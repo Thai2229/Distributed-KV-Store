@@ -64,6 +64,7 @@ RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
     SetTermAndVote(args.term, -1);
     role_ = Role::kFollower;
     leader_id_ = -1;
+    ResetDeadline();
   }
   // The log is empty until the replication PR, so every candidate is at least as up to date.
   uint64_t last_log_term = 0;
@@ -113,7 +114,7 @@ std::optional<int> RaftNode::LeaderId() const {
   return leader_id_;
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (term, id) are distinct
 void RaftNode::SetTermAndVote(uint64_t term, int voted_for) {
   int32_t vote = voted_for;
   std::string record(kRecordBytes, '\0');
@@ -130,6 +131,7 @@ void RaftNode::ResetDeadline() {
   deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(dist(rng_));
 }
 
+// A Wal failure throws out of this thread and terminates the process by design (fail-stop).
 void RaftNode::Run() {
   std::unique_lock lock(mutex_);
   auto next_beat = std::chrono::steady_clock::now();

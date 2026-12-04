@@ -37,7 +37,8 @@ struct AppendEntriesReply {
   bool success;
 };
 
-// nullopt means the peer is unreachable.
+// nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer
+// otherwise stalls heartbeats and Stop().
 class Transport {
  public:
   virtual ~Transport() = default;
@@ -65,6 +66,7 @@ class RaftNode {
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
 
+  // Start and Stop must not be called concurrently with each other.
   void Start();
   void Stop();
 

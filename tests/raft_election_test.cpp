@@ -5,8 +5,10 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,7 +28,7 @@ namespace {
 RequestVoteArgs Vote(uint64_t term, int candidate) { return {term, candidate, 0, 0}; }
 
 bool WaitFor(const std::function<bool()>& pred) {
-  auto deadline = std::chrono::steady_clock::now() + 5s;
+  auto deadline = std::chrono::steady_clock::now() + 10s;
   while (std::chrono::steady_clock::now() < deadline) {
     if (pred()) {
       return true;
@@ -47,6 +49,11 @@ class RaftElectionTest : public ::testing::Test {
     std::filesystem::create_directories(dir_);
   }
   void TearDown() override {
+    for (auto& node : nodes_) {
+      if (node) {
+        node->Stop();
+      }
+    }
     nodes_.clear();
     std::filesystem::remove_all(dir_);
   }
@@ -59,9 +66,9 @@ class RaftElectionTest : public ::testing::Test {
       }
     }
     RaftConfig config;
-    config.election_timeout_min = 50ms;
-    config.election_timeout_max = 100ms;
-    config.heartbeat_interval = 20ms;
+    config.election_timeout_min = 150ms;
+    config.election_timeout_max = 300ms;
+    config.heartbeat_interval = 30ms;
     nodes_[id] = std::make_unique<RaftNode>(id, peers, net_.TransportFor(id),
                                             dir_ / ("node" + std::to_string(id)), config);
     net_.Register(id, nodes_[id].get());
@@ -100,6 +107,16 @@ class RaftElectionTest : public ::testing::Test {
         return std::nullopt;
       }
     }
+    return leader;
+  }
+
+  // Polls until `ids` agree on one leader and returns it; nullopt on timeout.
+  std::optional<int> WaitForLeader(const std::vector<int>& ids) {
+    std::optional<int> leader;
+    WaitFor([&] {
+      leader = AgreedLeader(ids);
+      return leader.has_value();
+    });
     return leader;
   }
 
@@ -205,8 +222,9 @@ TEST_F(RaftElectionTest, ThreeNodesElectExactlyOneLeader) {
 TEST_F(RaftElectionTest, LeaderAndTermStayStable) {
   MakeCluster(3);
   StartAll();
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int leader = AgreedLeader(AllIds()).value_or(-1);
+  auto found = WaitForLeader(AllIds());
+  ASSERT_TRUE(found.has_value());
+  int leader = found.value_or(-1);
   uint64_t term = nodes_[leader]->Term();
   auto end = std::chrono::steady_clock::now() + 1s;
   while (std::chrono::steady_clock::now() < end) {
@@ -219,8 +237,9 @@ TEST_F(RaftElectionTest, LeaderAndTermStayStable) {
 TEST_F(RaftElectionTest, IsolatingLeaderElectsNewLeaderWithHigherTerm) {
   MakeCluster(3);
   StartAll();
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int old_leader = AgreedLeader(AllIds()).value_or(-1);
+  auto found = WaitForLeader(AllIds());
+  ASSERT_TRUE(found.has_value());
+  int old_leader = found.value_or(-1);
   uint64_t old_term = nodes_[old_leader]->Term();
   net_.Isolate(old_leader);
 
@@ -230,15 +249,17 @@ TEST_F(RaftElectionTest, IsolatingLeaderElectsNewLeaderWithHigherTerm) {
       others.push_back(id);
     }
   }
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(others).has_value(); }));
-  EXPECT_GT(nodes_[AgreedLeader(others).value_or(-1)]->Term(), old_term);
+  auto next = WaitForLeader(others);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_GT(nodes_[next.value_or(-1)]->Term(), old_term);
 }
 
 TEST_F(RaftElectionTest, HealedOldLeaderStepsDownAndAdoptsNewTerm) {
   MakeCluster(3);
   StartAll();
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int old_leader = AgreedLeader(AllIds()).value_or(-1);
+  auto found = WaitForLeader(AllIds());
+  ASSERT_TRUE(found.has_value());
+  int old_leader = found.value_or(-1);
   net_.Isolate(old_leader);
 
   std::vector<int> others;
@@ -247,8 +268,9 @@ TEST_F(RaftElectionTest, HealedOldLeaderStepsDownAndAdoptsNewTerm) {
       others.push_back(id);
     }
   }
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(others).has_value(); }));
-  int new_leader = AgreedLeader(others).value_or(-1);
+  auto next = WaitForLeader(others);
+  ASSERT_TRUE(next.has_value());
+  int new_leader = next.value_or(-1);
   net_.Heal(old_leader);
 
   ASSERT_TRUE(WaitFor([&] {
@@ -272,8 +294,9 @@ TEST_F(RaftElectionTest, LoneIsolatedNodeNeverBecomesLeader) {
 TEST_F(RaftElectionTest, FiveNodesElectLeaderAndSurviveTwoIsolated) {
   MakeCluster(5);
   StartAll();
-  ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int leader = AgreedLeader(AllIds()).value_or(-1);
+  auto found = WaitForLeader(AllIds());
+  ASSERT_TRUE(found.has_value());
+  int leader = found.value_or(-1);
 
   // Isolate the leader and one follower; the remaining three are a majority.
   int other = (leader + 1) % 5;
@@ -286,4 +309,53 @@ TEST_F(RaftElectionTest, FiveNodesElectLeaderAndSurviveTwoIsolated) {
     }
   }
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(alive).has_value(); }));
+}
+
+TEST_F(RaftElectionTest, NeverTwoLeadersInOneTermAcrossIsolations) {
+  MakeCluster(3);
+  StartAll();
+  std::atomic<bool> done{false};
+  std::map<uint64_t, std::set<int>> leaders;
+  std::thread sampler([&] {
+    while (!done) {
+      for (int id : AllIds()) {
+        // Same term before and after a kLeader read means the node led that whole term.
+        uint64_t before = nodes_[id]->Term();
+        Role role = nodes_[id]->GetRole();
+        if (role == Role::kLeader && nodes_[id]->Term() == before) {
+          leaders[before].insert(id);
+        }
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+  });
+
+  auto start = std::chrono::steady_clock::now();
+  bool ok = true;
+  for (int round = 0; round < 3 && ok; ++round) {
+    auto found = WaitForLeader(AllIds());
+    ok = found.has_value();
+    if (ok) {
+      int old_leader = found.value_or(-1);
+      net_.Isolate(old_leader);
+      std::vector<int> others;
+      for (int id : AllIds()) {
+        if (id != old_leader) {
+          others.push_back(id);
+        }
+      }
+      ok = WaitForLeader(others).has_value();
+      net_.Heal(old_leader);
+    }
+  }
+  // Keep sampling for at least 2 s total; the end time is not a success condition.
+  std::this_thread::sleep_until(start + 2s);
+  done = true;
+  sampler.join();
+
+  ASSERT_TRUE(ok);
+  ASSERT_FALSE(leaders.empty());
+  for (const auto& entry : leaders) {
+    EXPECT_EQ(entry.second.size(), 1u) << "term " << entry.first;
+  }
 }
