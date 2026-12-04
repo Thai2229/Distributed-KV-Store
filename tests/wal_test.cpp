@@ -1,0 +1,117 @@
+#include "kvstore/wal.h"
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using kvstore::Wal;
+using Records = std::vector<std::string>;
+
+class WalTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    path_ = std::filesystem::temp_directory_path() /
+            ("kvstore_wal_" + std::to_string(getpid()) + "_" +
+             ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    std::filesystem::remove(path_);
+  }
+  void TearDown() override { std::filesystem::remove(path_); }
+
+  std::filesystem::path path_;
+};
+
+TEST_F(WalTest, AppendThenReplayReturnsRecordsInOrder) {
+  Wal wal(path_);
+  wal.Append("one");
+  wal.Append("two");
+  wal.Append("three");
+  EXPECT_EQ(wal.Replay(), (Records{"one", "two", "three"}));
+}
+
+TEST_F(WalTest, EmptyFileReplaysEmpty) {
+  Wal wal(path_);
+  EXPECT_TRUE(wal.Replay().empty());
+}
+
+TEST_F(WalTest, EmptyRecordRoundTrips) {
+  Wal wal(path_);
+  wal.Append("");
+  wal.Append("x");
+  EXPECT_EQ(wal.Replay(), (Records{"", "x"}));
+}
+
+TEST_F(WalTest, ReopenReplaysPriorRecords) {
+  {
+    Wal wal(path_);
+    wal.Append("a");
+    wal.Append("b");
+  }
+  Wal wal(path_);
+  EXPECT_EQ(wal.Replay(), (Records{"a", "b"}));
+}
+
+TEST_F(WalTest, TornTailDroppedAndFileTruncated) {
+  {
+    Wal wal(path_);
+    wal.Append("aaa");
+    wal.Append("bbb");
+    wal.Append("ccc");
+  }
+  // Each record is 8 header bytes + 3 payload bytes; cut one byte off the last.
+  std::filesystem::resize_file(path_, 3 * 11 - 1);
+  Wal wal(path_);
+  EXPECT_EQ(wal.Replay(), (Records{"aaa", "bbb"}));
+  EXPECT_EQ(std::filesystem::file_size(path_), 2u * 11);
+  wal.Append("ddd");
+  EXPECT_EQ(wal.Replay(), (Records{"aaa", "bbb", "ddd"}));
+}
+
+TEST_F(WalTest, CrcMismatchStopsReplayAndDropsEverythingAfter) {
+  {
+    Wal wal(path_);
+    wal.Append("aaa");
+    wal.Append("bbb");
+    wal.Append("ccc");
+  }
+  {
+    // First payload byte of the middle record.
+    std::fstream f(path_, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(11 + 8);
+    f.put('X');
+  }
+  Wal wal(path_);
+  EXPECT_EQ(wal.Replay(), (Records{"aaa"}));
+  EXPECT_EQ(std::filesystem::file_size(path_), 11u);
+}
+
+TEST_F(WalTest, LargeRecordRoundTrips) {
+  std::string big(1 << 20, 'z');
+  big[12345] = 'q';
+  Wal wal(path_);
+  wal.Append(big);
+  EXPECT_EQ(wal.Replay(), (Records{big}));
+}
+
+TEST_F(WalTest, ConcurrentAppendsStayIntact) {
+  Wal wal(path_);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&wal, t] {
+      for (int i = 0; i < 100; ++i) {
+        wal.Append("t" + std::to_string(t) + "-" + std::to_string(i));
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  Records got = wal.Replay();
+  EXPECT_EQ(got.size(), 800u);
+  EXPECT_EQ(std::set<std::string>(got.begin(), got.end()).size(), 800u);
+}
