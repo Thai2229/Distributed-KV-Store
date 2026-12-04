@@ -1,5 +1,3 @@
-#include "kvstore/raft.h"
-
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -14,6 +12,7 @@
 #include <vector>
 
 #include "fake_network.h"
+#include "kvstore/raft.h"
 
 using kvstore::AppendEntriesArgs;
 using kvstore::RaftConfig;
@@ -106,6 +105,7 @@ class RaftElectionTest : public ::testing::Test {
 
   std::vector<int> AllIds() {
     std::vector<int> ids;
+    ids.reserve(size_);
     for (int i = 0; i < size_; ++i) {
       ids.push_back(i);
     }
@@ -206,7 +206,7 @@ TEST_F(RaftElectionTest, LeaderAndTermStayStable) {
   MakeCluster(3);
   StartAll();
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int leader = *AgreedLeader(AllIds());
+  int leader = AgreedLeader(AllIds()).value_or(-1);
   uint64_t term = nodes_[leader]->Term();
   auto end = std::chrono::steady_clock::now() + 1s;
   while (std::chrono::steady_clock::now() < end) {
@@ -220,7 +220,7 @@ TEST_F(RaftElectionTest, IsolatingLeaderElectsNewLeaderWithHigherTerm) {
   MakeCluster(3);
   StartAll();
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int old_leader = *AgreedLeader(AllIds());
+  int old_leader = AgreedLeader(AllIds()).value_or(-1);
   uint64_t old_term = nodes_[old_leader]->Term();
   net_.Isolate(old_leader);
 
@@ -231,14 +231,14 @@ TEST_F(RaftElectionTest, IsolatingLeaderElectsNewLeaderWithHigherTerm) {
     }
   }
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(others).has_value(); }));
-  EXPECT_GT(nodes_[*AgreedLeader(others)]->Term(), old_term);
+  EXPECT_GT(nodes_[AgreedLeader(others).value_or(-1)]->Term(), old_term);
 }
 
 TEST_F(RaftElectionTest, HealedOldLeaderStepsDownAndAdoptsNewTerm) {
   MakeCluster(3);
   StartAll();
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int old_leader = *AgreedLeader(AllIds());
+  int old_leader = AgreedLeader(AllIds()).value_or(-1);
   net_.Isolate(old_leader);
 
   std::vector<int> others;
@@ -248,7 +248,7 @@ TEST_F(RaftElectionTest, HealedOldLeaderStepsDownAndAdoptsNewTerm) {
     }
   }
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(others).has_value(); }));
-  int new_leader = *AgreedLeader(others);
+  int new_leader = AgreedLeader(others).value_or(-1);
   net_.Heal(old_leader);
 
   ASSERT_TRUE(WaitFor([&] {
@@ -273,7 +273,7 @@ TEST_F(RaftElectionTest, FiveNodesElectLeaderAndSurviveTwoIsolated) {
   MakeCluster(5);
   StartAll();
   ASSERT_TRUE(WaitFor([&] { return AgreedLeader(AllIds()).has_value(); }));
-  int leader = *AgreedLeader(AllIds());
+  int leader = AgreedLeader(AllIds()).value_or(-1);
 
   // Isolate the leader and one follower; the remaining three are a majority.
   int other = (leader + 1) % 5;
