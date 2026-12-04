@@ -7,7 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 
-add_library(kvstore_core STATIC src/version.cpp src/kv_store.cpp src/thread_pool.cpp)
+add_library(kvstore_core STATIC src/version.cpp src/kv_store.cpp src/thread_pool.cpp src/wal.cpp
+    src/durable_kv_store.cpp)
 target_include_directories(kvstore_core PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(kvstore_core PUBLIC Threads::Threads)
