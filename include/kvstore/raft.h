@@ -4,9 +4,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,16 +28,32 @@ struct RequestVoteReply {
   bool granted;
 };
 
-// Heartbeat only; the log replication PR adds entries.
+struct LogEntry {
+  uint64_t term;
+  std::string command;
+};
+
+// Heartbeat when entries is empty.
 struct AppendEntriesArgs {
   uint64_t term;
   int leader_id;
+  uint64_t prev_log_index = 0;
+  uint64_t prev_log_term = 0;
+  std::vector<LogEntry> entries = {};
+  uint64_t leader_commit = 0;
 };
 
+// conflict_index: on failure, where the leader should retry from; on success, the follower's last
+// log index after the append.
 struct AppendEntriesReply {
   uint64_t term;
   bool success;
+  uint64_t conflict_index = 0;
 };
+
+// Called in order, exactly once per committed index, from an applier thread and never while the
+// node mutex is held. After a restart, applying starts again from index 1.
+using ApplyFn = std::function<void(uint64_t index, const std::string& command)>;
 
 // nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer
 // otherwise stalls heartbeats and Stop().
@@ -61,7 +79,7 @@ enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 class RaftNode {
  public:
   RaftNode(int id, std::vector<int> peers, Transport& transport, std::filesystem::path state_path,
-           RaftConfig config = {});
+           RaftConfig config = {}, ApplyFn apply = {});
   ~RaftNode();  // calls Stop()
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
@@ -76,6 +94,14 @@ class RaftNode {
   Role GetRole() const;
   uint64_t Term() const;
   std::optional<int> LeaderId() const;
+
+  // Leader only: appends to the log (persisted before returning) and returns the entry's index.
+  // A non-leader returns nullopt.
+  std::optional<uint64_t> Propose(std::string command);
+  // The log is 1-indexed. EntryAt returns nullopt outside [1, LastLogIndex()].
+  uint64_t LastLogIndex() const;
+  uint64_t CommitIndex() const;
+  std::optional<LogEntry> EntryAt(uint64_t index) const;
 
  private:
   void Run();

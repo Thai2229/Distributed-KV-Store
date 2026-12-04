@@ -12,7 +12,7 @@ constexpr std::size_t kRecordBytes = sizeof(uint64_t) + sizeof(int32_t);
 }  // namespace
 
 RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
-                   std::filesystem::path state_path, RaftConfig config)
+                   std::filesystem::path state_path, RaftConfig config, ApplyFn /*apply*/)
     : id_(id),
       peers_(std::move(peers)),
       transport_(transport),
