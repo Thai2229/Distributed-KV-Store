@@ -1,5 +1,7 @@
 #include "kvstore/thread_pool.h"
 
+#include <gtest/gtest.h>
+
 #include <atomic>
 #include <chrono>
 #include <set>
@@ -7,8 +9,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#include <gtest/gtest.h>
 
 #include "kvstore/kv_store.h"
 
@@ -30,6 +30,7 @@ TEST(ThreadPool, RunsOnMultipleThreads) {
   ThreadPool pool(4);
   std::atomic<int> arrived{0};
   std::vector<std::future<std::thread::id>> ids;
+  ids.reserve(4);
   // Each task waits for all 4 to be running at once, so it only finishes if
   // they run concurrently on distinct threads.
   for (int i = 0; i < 4; ++i) {
