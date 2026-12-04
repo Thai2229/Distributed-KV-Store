@@ -100,8 +100,8 @@ TEST_F(WalTest, LargeRecordRoundTrips) {
 
 TEST_F(WalTest, ConcurrentAppendsStayIntact) {
   Wal wal(path_);
-  threads.reserve(8);
   std::vector<std::thread> threads;
+  threads.reserve(8);
   for (int t = 0; t < 8; ++t) {
     threads.emplace_back([&wal, t] {
       for (int i = 0; i < 100; ++i) {
