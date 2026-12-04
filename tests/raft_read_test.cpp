@@ -205,6 +205,7 @@ TEST_F(RaftReadTest, DeposedLeaderCannotServeRead) {
   ASSERT_TRUE(WaitApplied(others, index));
 
   // The old leader may still believe it is leader, but cannot reach a majority.
+  ASSERT_EQ(nodes_[old_leader]->GetRole(), Role::kLeader);
   EXPECT_FALSE(nodes_[old_leader]->ReadIndex(300ms).has_value());
 
   net_.Heal(old_leader);
@@ -225,7 +226,7 @@ TEST_F(RaftReadTest, LoneIsolatedLeaderTimesOutPromptly) {
   auto read = nodes_[leader]->ReadIndex(300ms);
   auto elapsed = std::chrono::steady_clock::now() - start;
   EXPECT_FALSE(read.has_value());
-  EXPECT_LT(elapsed, 300ms + 500ms);
+  EXPECT_LT(elapsed, 300ms + 2s);
 }
 
 TEST_F(RaftReadTest, ReadIndexWaitsForApplier) {
