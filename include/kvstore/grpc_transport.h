@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 
+#include "kv.grpc.pb.h"
 #include "kvstore/raft.h"
 
 namespace kvstore {
@@ -25,9 +26,12 @@ class GrpcTransport : public Transport {
 
  private:
   std::map<int, std::string> peer_addresses_;
-  [[maybe_unused]] std::chrono::milliseconds deadline_;  // stub: used once implemented
+  std::chrono::milliseconds deadline_;
   std::mutex mutex_;
-  std::map<int, std::shared_ptr<grpc::Channel>> channels_;
+  // Each stub owns its channel.
+  std::map<int, std::shared_ptr<v1::RaftService::Stub>> stubs_;
+  // Null for an unknown peer.
+  std::shared_ptr<v1::RaftService::Stub> StubFor(int peer);
 };
 
 }  // namespace kvstore

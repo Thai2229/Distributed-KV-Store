@@ -1,24 +1,329 @@
 #include "kvstore/kv_server.h"
 
+#include <grpcpp/grpcpp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
+
+#include "kv.grpc.pb.h"
+#include "kvstore/grpc_transport.h"
+#include "kvstore/kv_store.h"
 
 namespace kvstore {
 
-struct KvServer::Impl {
-  ServerConfig config;
+namespace {
+
+// Command: [op][u64 node id][u64 request seq][u64 key length][key][value]; empty = no-op.
+constexpr char kOpPut = 'P';
+constexpr char kOpDelete = 'D';
+constexpr std::size_t kHeaderBytes = 1 + 8 + 8 + 8;
+// A leader may batch several entries per AppendEntries.
+constexpr int kMaxMessageBytes = static_cast<int>(64 * kMaxCommandBytes);
+
+void PutU64(std::string& out, uint64_t value) {
+  for (int shift = 0; shift < 64; shift += 8) {
+    out.push_back(static_cast<char>(value >> shift));
+  }
+}
+
+uint64_t GetU64(const std::string& in, std::size_t pos) {
+  uint64_t value = 0;
+  for (int i = 0; i < 8; ++i) {
+    value |=
+        static_cast<uint64_t>(static_cast<unsigned char>(in[pos + static_cast<std::size_t>(i)]))
+        << (8 * i);
+  }
+  return value;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (key, value)
+std::string Encode(char op, uint64_t node, uint64_t seq, const std::string& key,
+                   const std::string& value) {
+  std::string command(1, op);
+  PutU64(command, node);
+  PutU64(command, seq);
+  PutU64(command, key.size());
+  command += key;
+  command += value;
+  return command;
+}
+
+// A request waiting for its own command to be applied.
+struct Waiter {
+  bool done = false;
+  bool existed = false;
 };
 
-KvServer::KvServer(ServerConfig config) : impl_(new Impl{std::move(config)}) {}
+}  // namespace
 
-KvServer::~KvServer() = default;
+struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
+  using Id = std::pair<uint64_t, uint64_t>;
+  using Clock = std::chrono::steady_clock;
 
-void KvServer::Start() { throw std::logic_error("KvServer::Start: not implemented"); }
+  explicit Impl(ServerConfig cfg) : config(std::move(cfg)) {}
 
-void KvServer::Stop() {}
+  ServerConfig config;
+  KvStore store;
+  std::mutex mutex;  // guards waiters, last_applied; never held across Raft or gRPC calls
+  std::condition_variable cv;
+  std::map<Id, Waiter*> waiters;
+  uint64_t last_applied = 0;
+  std::atomic<bool> stopped{false};
+  // Seeded from the clock so ids differ across restarts (old log entries carry old ids).
+  std::atomic<uint64_t> next_seq{static_cast<uint64_t>(Clock::now().time_since_epoch().count())};
+  int port = 0;
+  std::unique_ptr<GrpcTransport> transport;
+  std::unique_ptr<RaftNode> node;
+  std::unique_ptr<grpc::Server> server;
 
-int KvServer::Port() const { throw std::logic_error("KvServer::Port: not implemented"); }
+  void Apply(uint64_t index, const std::string& command) {
+    bool decoded = false;
+    bool existed = false;
+    Id id;
+    if (command.size() >= kHeaderBytes && (command[0] == kOpPut || command[0] == kOpDelete) &&
+        GetU64(command, 17) <= command.size() - kHeaderBytes) {
+      id = {GetU64(command, 1), GetU64(command, 9)};
+      std::string key = command.substr(kHeaderBytes, GetU64(command, 17));
+      decoded = true;
+      if (command[0] == kOpPut) {
+        store.Put(key, command.substr(kHeaderBytes + key.size()));
+      } else {
+        existed = store.Delete(key);
+      }
+    }
+    {
+      std::lock_guard lock(mutex);
+      last_applied = index;
+      auto waiter = waiters.find(id);
+      if (decoded && waiter != waiters.end()) {
+        waiter->second->done = true;
+        waiter->second->existed = existed;
+      }
+    }
+    cv.notify_all();
+  }
 
-RaftNode& KvServer::Raft() { throw std::logic_error("KvServer::Raft: not implemented"); }
+  std::string LeaderAddress() {
+    auto leader = node->LeaderId();
+    if (!leader.has_value() || !config.peers.contains(*leader)) {
+      return "";
+    }
+    return config.peers.at(*leader);
+  }
+
+  // Proposes a Put (value set) or Delete and waits until it is applied here.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (key, value)
+  v1::Code Submit(char op, const std::string& key, const std::string& value, std::string& leader,
+                  bool& existed) {
+    auto deadline = Clock::now() + config.request_timeout;
+    Id id{static_cast<uint64_t>(config.id), next_seq++};
+    Waiter waiter;
+    {
+      std::lock_guard lock(mutex);
+      waiters[id] = &waiter;
+    }
+    auto index = node->Propose(Encode(op, id.first, id.second, key, value));
+    std::unique_lock lock(mutex);
+    bool woke = index.has_value() && cv.wait_until(lock, deadline, [&] {
+      return waiter.done || stopped || last_applied >= *index;
+    });
+    waiters.erase(id);
+    lock.unlock();
+    if (!index.has_value()) {
+      leader = LeaderAddress();
+      return v1::NOT_LEADER;
+    }
+    if (waiter.done) {
+      existed = waiter.existed;
+      return v1::OK;
+    }
+    if (!woke) {
+      return v1::TIMEOUT;
+    }
+    return v1::UNAVAILABLE;  // our entry was replaced by another leader's, or we are stopping
+  }
+
+  grpc::Status RequestVote(grpc::ServerContext*, const v1::RequestVoteArgs* request,
+                           v1::RequestVoteReply* reply) override {
+    if (!config.peers.contains(request->candidate_id())) {
+      return {grpc::StatusCode::INVALID_ARGUMENT, "unknown candidate"};
+    }
+    auto result = node->HandleRequestVote({request->term(), request->candidate_id(),
+                                           request->last_log_index(), request->last_log_term()});
+    reply->set_term(result.term);
+    reply->set_granted(result.granted);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status AppendEntries(grpc::ServerContext*, const v1::AppendEntriesArgs* request,
+                             v1::AppendEntriesReply* reply) override {
+    bool too_big = std::ranges::any_of(request->entries(), [](const v1::LogEntry& entry) {
+      return entry.command().size() > kMaxCommandBytes;
+    });
+    if (!config.peers.contains(request->leader_id()) ||
+        static_cast<std::size_t>(request->entries_size()) > kMaxAppendEntries || too_big) {
+      return {grpc::StatusCode::INVALID_ARGUMENT, "bad AppendEntries"};
+    }
+    AppendEntriesArgs args{request->term(), request->leader_id(), request->prev_log_index(),
+                           request->prev_log_term()};
+    args.leader_commit = request->leader_commit();
+    for (const auto& entry : request->entries()) {
+      args.entries.push_back({entry.term(), entry.command()});
+    }
+    auto result = node->HandleAppendEntries(args);
+    reply->set_term(result.term);
+    reply->set_success(result.success);
+    reply->set_conflict_index(result.conflict_index);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Put(grpc::ServerContext*, const v1::PutRequest* request,
+                   v1::PutResponse* response) override {
+    if (request->key().empty() || request->key().size() > kMaxKeyBytes ||
+        request->value().size() > kMaxValueBytes) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    std::string leader;
+    bool existed = false;
+    response->set_code(Submit(kOpPut, request->key(), request->value(), leader, existed));
+    response->set_leader_address(leader);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
+                      v1::DeleteResponse* response) override {
+    if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    std::string leader;
+    bool existed = false;
+    response->set_code(Submit(kOpDelete, request->key(), "", leader, existed));
+    response->set_leader_address(leader);
+    response->set_existed(existed);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
+                   v1::GetResponse* response) override {
+    if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    auto deadline = Clock::now() + config.request_timeout;
+    bool proposed_noop = false;
+    while (!stopped) {
+      auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+      if (remaining <= std::chrono::milliseconds(0)) {
+        response->set_code(v1::TIMEOUT);
+        return grpc::Status::OK;
+      }
+      if (node->ReadIndex(remaining).has_value()) {
+        auto value = store.Get(request->key());
+        response->set_code(v1::OK);
+        response->set_found(value.has_value());
+        response->set_value(value.value_or(""));
+        return grpc::Status::OK;
+      }
+      if (node->GetRole() != Role::kLeader) {
+        response->set_code(v1::NOT_LEADER);
+        response->set_leader_address(LeaderAddress());
+        return grpc::Status::OK;
+      }
+      if (!proposed_noop) {  // ReadIndex needs an entry committed in the current term
+        proposed_noop = node->Propose("").has_value();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    response->set_code(v1::UNAVAILABLE);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Status(grpc::ServerContext*, const v1::StatusRequest*,
+                      v1::StatusResponse* response) override {
+    response->set_code(v1::OK);
+    response->set_node_id(config.id);
+    switch (node->GetRole()) {
+      case Role::kLeader:
+        response->set_role("leader");
+        break;
+      case Role::kCandidate:
+        response->set_role("candidate");
+        break;
+      case Role::kFollower:
+        response->set_role("follower");
+        break;
+    }
+    response->set_term(node->Term());
+    response->set_leader_id(node->LeaderId().value_or(-1));
+    response->set_commit_index(node->CommitIndex());
+    response->set_last_log_index(node->LastLogIndex());
+    return grpc::Status::OK;
+  }
+};
+
+KvServer::KvServer(ServerConfig config) : impl_(new Impl(std::move(config))) {}
+
+KvServer::~KvServer() { Stop(); }
+
+void KvServer::Start() {
+  auto& impl = *impl_;
+  std::filesystem::create_directories(impl.config.data_dir);
+  std::vector<int> peer_ids;
+  peer_ids.reserve(impl.config.peers.size());
+  for (const auto& peer : impl.config.peers) {
+    peer_ids.push_back(peer.first);
+  }
+  impl.transport = std::make_unique<GrpcTransport>(impl.config.peers, impl.config.rpc_deadline);
+  impl.node = std::make_unique<RaftNode>(
+      impl.config.id, peer_ids, *impl.transport, impl.config.data_dir / "raft_state",
+      impl.config.raft,
+      [&impl](uint64_t index, const std::string& command) { impl.Apply(index, command); });
+
+  grpc::ServerBuilder builder;
+  // No TLS/auth yet: plaintext listener.
+  builder.AddListeningPort(impl.config.listen_address, grpc::InsecureServerCredentials(),
+                           &impl.port);
+  builder.SetMaxReceiveMessageSize(kMaxMessageBytes);
+  builder.SetMaxSendMessageSize(kMaxMessageBytes);
+  builder.RegisterService(static_cast<v1::RaftService::Service*>(&impl));
+  builder.RegisterService(static_cast<v1::KvService::Service*>(&impl));
+  impl.server = builder.BuildAndStart();
+  if (!impl.server || impl.port == 0) {
+    throw std::runtime_error("cannot listen on " + impl.config.listen_address);
+  }
+  impl.node->Start();
+}
+
+void KvServer::Stop() {
+  auto& impl = *impl_;
+  if (impl.stopped.exchange(true)) {
+    return;
+  }
+  {
+    std::lock_guard lock(impl.mutex);  // pairs with the waiters' predicate
+  }
+  impl.cv.notify_all();
+  if (impl.node) {
+    impl.node->Stop();
+  }
+  if (impl.server) {
+    impl.server->Shutdown(std::chrono::system_clock::now() + std::chrono::milliseconds(500));
+  }
+}
+
+int KvServer::Port() const { return impl_->port; }
+
+RaftNode& KvServer::Raft() { return *impl_->node; }
 
 }  // namespace kvstore
