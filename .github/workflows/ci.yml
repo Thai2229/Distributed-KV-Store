@@ -8,7 +8,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ libgtest-dev libgrpc++-dev protobuf-compiler-grpc libprotobuf-dev clang-format clang-tidy
+          sudo apt-get install -y cmake g++ libgtest-dev clang-format clang-tidy
       - name: Configure
         run: cmake -S . -B build
       - name: Build
@@ -17,3 +17,5 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Format check
         run: find src include tests -name '*.cpp' -o -name '*.h' | xargs clang-format --dry-run -Werror
+      - name: Lint
+        run: clang-tidy -p build src/*.cpp tests/*.cpp
