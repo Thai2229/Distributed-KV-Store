@@ -53,6 +53,7 @@ struct AppendEntriesReply {
 
 // Called in order, exactly once per committed index, from an applier thread and never while the
 // node mutex is held. After a restart, applying starts again from index 1.
+// Runs on the applier thread: must not throw or call Stop() on the same node.
 using ApplyFn = std::function<void(uint64_t index, const std::string& command)>;
 
 // nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer

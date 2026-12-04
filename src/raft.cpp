@@ -118,7 +118,8 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   }
   if (args.prev_log_index > 0 && log_[args.prev_log_index - 1].term != args.prev_log_term) {
     uint64_t hint = args.prev_log_index;
-    while (hint > 1 && log_[hint - 2].term == args.prev_log_term) {
+    uint64_t conflict_term = log_[hint - 1].term;
+    while (hint > 1 && log_[hint - 2].term == conflict_term) {
       --hint;
     }
     return {current_term_, false, hint};
@@ -204,6 +205,7 @@ void RaftNode::ApplyLoop() {
     std::string command = log_[index - 1].command;
     lock.unlock();
     if (apply_) {
+      // An exception here terminates the process by design (fail-stop, same as Run()).
       apply_(index, command);
     }
     lock.lock();
