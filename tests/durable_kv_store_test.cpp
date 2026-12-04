@@ -89,6 +89,7 @@ TEST_F(DurableKvStoreTest, ConcurrentWritersLogOrderMatchesApplyOrder) {
     DurableKvStore s(path_);
     std::atomic<int> ready{0};
     std::vector<std::thread> threads;
+    threads.reserve(threads_n);
     for (int t = 0; t < threads_n; ++t) {
       threads.emplace_back([&s, &ready, t] {
         ++ready;

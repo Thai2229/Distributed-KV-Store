@@ -39,6 +39,7 @@ DurableKvStore::DurableKvStore(std::filesystem::path wal_path) : wal_(std::move(
 }
 
 void DurableKvStore::Put(std::string key, std::string value) {
+  std::lock_guard<std::mutex> lock(write_mutex_);
   wal_.Append(Encode('P', key, value));
   store_.Put(std::move(key), std::move(value));
 }
@@ -48,6 +49,7 @@ std::optional<std::string> DurableKvStore::Get(const std::string& key) const {
 }
 
 bool DurableKvStore::Delete(const std::string& key) {
+  std::lock_guard<std::mutex> lock(write_mutex_);
   wal_.Append(Encode('D', key, ""));
   return store_.Delete(key);
 }

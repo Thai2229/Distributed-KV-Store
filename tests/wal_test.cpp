@@ -132,8 +132,8 @@ TEST_F(WalTest, HeaderLengthOverCapIsBadTail) {
   }
   {
     std::ofstream f(path_, std::ios::binary | std::ios::app);
-    const unsigned char header[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
-    f.write(reinterpret_cast<const char*>(header), sizeof(header));
+    const std::array<unsigned char, 8> header = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
+    f.write(reinterpret_cast<const char*>(header.data()), header.size());
   }
   Wal wal(path_);
   EXPECT_EQ(wal.Replay(), (Records{"good"}));

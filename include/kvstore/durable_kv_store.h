@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -22,6 +23,7 @@ class DurableKvStore {
   std::size_t Size() const;
 
  private:
+  std::mutex write_mutex_;  // keeps log order equal to apply order
   Wal wal_;
   KvStore store_;
 };

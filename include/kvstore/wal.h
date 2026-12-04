@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -7,6 +8,8 @@
 #include <vector>
 
 namespace kvstore {
+
+constexpr std::size_t kMaxRecordBytes = std::size_t{64} * 1024 * 1024;
 
 // Write-ahead log. Record format: [u32 length][u32 crc32 of payload][payload].
 // Append is thread-safe. Throws std::runtime_error on I/O failure.
@@ -28,6 +31,7 @@ class Wal {
   std::filesystem::path path_;
   int fd_ = -1;
   std::mutex mutex_;
+  bool failed_ = false;  // set after an unrecoverable I/O error; Append then always throws
 };
 
 }  // namespace kvstore
