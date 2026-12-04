@@ -104,6 +104,19 @@ class RaftNode {
   uint64_t CommitIndex() const;
   std::optional<LogEntry> EntryAt(uint64_t index) const;
 
+  // Linearizable read barrier (Raft ReadIndex). Only a leader returns a value. It
+  //  1. requires that the leader has already committed an entry from its CURRENT term, otherwise it
+  //     returns nullopt (not ready: the caller retries or proposes a no-op command; no no-op entry
+  //     is appended automatically),
+  //  2. records read_index = commit_index,
+  //  3. confirms it is still leader with a heartbeat round started AFTER this call and acknowledged
+  //     by a majority in the same term,
+  //  4. waits until the applier has applied at least read_index, then returns read_index.
+  // Returns nullopt if not leader, leadership is lost or the term changes while waiting, a majority
+  // is unreachable, or `timeout` expires. After a value is returned, a state machine that has
+  // applied up to read_index (via ApplyFn) is a linearizable view.
+  std::optional<uint64_t> ReadIndex(std::chrono::milliseconds timeout = std::chrono::seconds(1));
+
  private:
   void Run();
   void Elect(std::unique_lock<std::mutex>& lock);
