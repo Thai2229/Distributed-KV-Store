@@ -110,20 +110,16 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   if (args.term < current_term_) {
     return {current_term_, false};
   }
-  // Validate before persisting or mutating anything.
+  // Checks that need no log: reject forged messages before persisting or mutating anything.
   uint64_t previous_term = 0;
-  if (args.prev_log_index > 0 && args.prev_log_index <= log_.size()) {
-    previous_term = log_[args.prev_log_index - 1].term;
+  if (args.prev_log_index > 0) {
+    previous_term = args.prev_log_term;
   }
-  for (std::size_t i = 0; i < args.entries.size(); ++i) {
-    uint64_t index = args.prev_log_index + 1 + i;
-    uint64_t term = args.entries[i].term;
-    // A conflict at or below commit_index_ is rejected; identical duplicates are fine.
-    if (term == 0 || term > args.term || term < previous_term ||
-        (index <= commit_index_ && (index > log_.size() || log_[index - 1].term != term))) {
+  for (const auto& entry : args.entries) {
+    if (entry.term == 0 || entry.term > args.term || entry.term < previous_term) {
       return {current_term_, false};
     }
-    previous_term = term;
+    previous_term = entry.term;
   }
   if (args.term > current_term_) {
     SetTermAndVote(args.term, -1);
@@ -142,6 +138,15 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
       --hint;
     }
     return {current_term_, false, hint};
+  }
+  // prev_log_index <= log_.size() here, so the index arithmetic cannot wrap.
+  for (std::size_t i = 0; i < args.entries.size(); ++i) {
+    uint64_t index = args.prev_log_index + 1 + i;
+    // A conflict at or below commit_index_ is rejected; identical duplicates are fine.
+    if (index <= commit_index_ &&
+        (index > log_.size() || log_[index - 1].term != args.entries[i].term)) {
+      return {current_term_, false};
+    }
   }
   for (std::size_t i = 0; i < args.entries.size(); ++i) {
     uint64_t index = args.prev_log_index + 1 + i;

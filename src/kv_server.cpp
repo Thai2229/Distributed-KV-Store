@@ -85,6 +85,18 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   std::unique_ptr<GrpcTransport> transport;
   std::unique_ptr<RaftNode> node;
   std::unique_ptr<grpc::Server> server;
+  std::atomic<std::size_t> in_flight{0};  // Put/Get/Delete calls being served
+
+  // Admission control: counts a client call, or reports that the cap is reached.
+  struct Admission {
+    explicit Admission(std::atomic<std::size_t>& counter)
+        : counter_(counter), admitted(counter.fetch_add(1) < kMaxConcurrentClientRequests) {}
+    ~Admission() { counter_.fetch_sub(1); }
+    Admission(const Admission&) = delete;
+    Admission& operator=(const Admission&) = delete;
+    std::atomic<std::size_t>& counter_;
+    bool admitted;
+  };
 
   void Apply(uint64_t index, const std::string& command) {
     bool decoded = false;
@@ -192,6 +204,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Put(grpc::ServerContext*, const v1::PutRequest* request,
                    v1::PutResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes ||
         request->value().size() > kMaxValueBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
@@ -206,6 +222,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
                       v1::DeleteResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
@@ -220,6 +240,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
                    v1::GetResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
@@ -287,9 +311,11 @@ KvServer::~KvServer() { Stop(); }
 
 void KvServer::Start() {
   auto& impl = *impl_;
-  std::filesystem::create_directories(impl.config.data_dir);
-  std::filesystem::permissions(impl.config.data_dir, std::filesystem::perms::owner_all,
-                               std::filesystem::perm_options::replace);
+  // Only a directory created here gets 0700; an existing one (or a symlink target) is left alone.
+  if (std::filesystem::create_directories(impl.config.data_dir)) {
+    std::filesystem::permissions(impl.config.data_dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
+  }
   std::vector<int> peer_ids;
   peer_ids.reserve(impl.config.peers.size());
   for (const auto& peer : impl.config.peers) {
@@ -306,7 +332,8 @@ void KvServer::Start() {
   builder.AddListeningPort(impl.config.listen_address, grpc::InsecureServerCredentials(),
                            &impl.port);
   grpc::ResourceQuota quota;
-  quota.SetMaxThreads(64);
+  quota.SetMaxThreads(64);  // client calls are capped at kMaxConcurrentClientRequests (32), leaving
+                            // >= 32 for Raft/Status
   builder.SetResourceQuota(quota);
   builder.AddChannelArgument(GRPC_ARG_MAX_CONNECTION_IDLE_MS, 5 * 60 * 1000);
   builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, 100);
