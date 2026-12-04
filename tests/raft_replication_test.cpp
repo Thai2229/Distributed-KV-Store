@@ -83,16 +83,12 @@ class RaftReplicationTest : public ::testing::Test {
         peers.push_back(i);
       }
     }
-    RaftConfig config;
-    config.election_timeout_min = 150ms;
-    config.election_timeout_max = 300ms;
-    config.heartbeat_interval = 30ms;
     auto apply = [this, id](uint64_t index, const std::string& command) {
       std::lock_guard<std::mutex> lock(applied_mutex_);
       applied_[id].emplace_back(index, command);
     };
     nodes_[id] = std::make_unique<RaftNode>(id, peers, net_.TransportFor(id),
-                                            dir_ / ("node" + std::to_string(id)), config, apply);
+                                            dir_ / ("node" + std::to_string(id)), config_, apply);
     net_.Register(id, nodes_[id].get());
   }
 
@@ -206,6 +202,7 @@ class RaftReplicationTest : public ::testing::Test {
   }
 
   std::filesystem::path dir_;
+  RaftConfig config_ = {150ms, 300ms, 30ms};
   int size_ = 0;
   FakeNetwork net_;
   std::mutex applied_mutex_;
@@ -223,16 +220,47 @@ TEST_F(RaftReplicationTest, RejectsWhenPrevLogIndexIsBeyondLog) {
   EXPECT_EQ(nodes_[0]->LastLogIndex(), 0u);
 }
 
-TEST_F(RaftReplicationTest, RejectsWhenPrevLogTermDiffersAndHintsAtOrBeforePrev) {
+TEST_F(RaftReplicationTest, TermMismatchHintsAtFirstIndexOfFollowersConflictingTerm) {
   MakeCluster(3);
   ASSERT_TRUE(
       nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
   auto reply = nodes_[0]->HandleAppendEntries(Append(2, 3, 2, {{2, "x"}}));
   EXPECT_FALSE(reply.success);
-  EXPECT_GE(reply.conflict_index, 1u);
-  EXPECT_LE(reply.conflict_index, 3u);  // must move the leader's nextIndex back
+  EXPECT_EQ(reply.conflict_index, 1u);  // follower's term-1 run starts at index 1
   EXPECT_EQ(nodes_[0]->LastLogIndex(), 3u);
   EXPECT_TRUE(EntryIs(*nodes_[0], 3, 1, "c"));
+}
+
+TEST_F(RaftReplicationTest, ConflictHintSkipsFollowersWholeTermRunNotLeadersTerm) {
+  MakeCluster(3);
+  ASSERT_TRUE(nodes_[0]
+                  ->HandleAppendEntries(
+                      Append(3, 0, 0, {{1, "a"}, {3, "b"}, {3, "c"}, {2, "d"}, {2, "e"}, {2, "f"}}))
+                  .success);
+  auto reply = nodes_[0]->HandleAppendEntries(Append(4, 6, 4, {}));
+  EXPECT_FALSE(reply.success);
+  EXPECT_EQ(reply.conflict_index, 4u);  // first index of the follower's term-2 run
+}
+
+TEST_F(RaftReplicationTest, ConflictHintIsPrevIndexWhenFollowersTermRunIsOneEntry) {
+  MakeCluster(3);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{1, "a"}, {3, "b"}, {2, "c"}})).success);
+  auto reply = nodes_[0]->HandleAppendEntries(Append(3, 3, 3, {}));
+  EXPECT_FALSE(reply.success);
+  EXPECT_EQ(reply.conflict_index, 3u);  // index 2 already has the leader's term, so retry at 3
+}
+
+TEST_F(RaftReplicationTest, StaleTermAppendEntriesIsRejectedAndChangesNothing) {
+  MakeCluster(3);
+  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{3, "a"}}, 1)).success);
+  auto reply = nodes_[0]->HandleAppendEntries(Append(2, 0, 0, {{2, "x"}, {2, "y"}}, 2));
+  EXPECT_FALSE(reply.success);
+  EXPECT_EQ(reply.term, 3u);
+  EXPECT_EQ(nodes_[0]->Term(), 3u);
+  EXPECT_EQ(nodes_[0]->LastLogIndex(), 1u);
+  EXPECT_EQ(nodes_[0]->CommitIndex(), 1u);
+  EXPECT_TRUE(EntryIs(*nodes_[0], 1, 3, "a"));
 }
 
 TEST_F(RaftReplicationTest, AppendsEntriesAndReportsLastIndex) {
@@ -352,6 +380,34 @@ TEST_F(RaftReplicationTest, TruncatedSuffixStaysTruncatedAfterRestart) {
   EXPECT_EQ(nodes_[0]->EntryAt(3), std::nullopt);
 }
 
+TEST_F(RaftReplicationTest, TornLogTailIsDroppedOnRecovery) {
+  MakeCluster(3);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+  nodes_[0].reset();
+  auto log_path = dir_ / "node0.log";
+  std::filesystem::resize_file(log_path, std::filesystem::file_size(log_path) - 3);
+  MakeNode(0);
+  EXPECT_EQ(nodes_[0]->LastLogIndex(), 2u);
+  EXPECT_TRUE(EntryIs(*nodes_[0], 2, 1, "b"));
+  EXPECT_EQ(nodes_[0]->EntryAt(3), std::nullopt);
+}
+
+TEST_F(RaftReplicationTest, LeaderDoesNotCommitOlderTermEntryByCountingReplicas) {
+  MakeCluster(3);
+  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "old"}})).success);
+  nodes_[0]->Start();  // peers are never started: they only answer RPCs
+  ASSERT_TRUE(WaitFor([&] { return nodes_[0]->GetRole() == Role::kLeader; }));
+  ASSERT_TRUE(WaitFor([&] {
+    return nodes_[1]->LastLogIndex() == 1 && nodes_[2]->LastLogIndex() == 1;
+  }));  // the term-1 entry is on a majority
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(nodes_[0]->CommitIndex(), 0u);
+
+  ASSERT_TRUE(nodes_[0]->Propose("new").has_value());
+  EXPECT_TRUE(WaitFor([&] { return nodes_[0]->CommitIndex() == 2; }));
+}
+
 // Timing tests.
 
 TEST_F(RaftReplicationTest, ProposeOnLeaderIsAppliedOnAllNodesInOrder) {
@@ -385,7 +441,7 @@ TEST_F(RaftReplicationTest, ProposeOnFollowerReturnsNullopt) {
   EXPECT_EQ(nodes_[follower]->LastLogIndex(), 0u);
 }
 
-TEST_F(RaftReplicationTest, IsolatedFollowerCatchesUpAfterHeal) {
+TEST_F(RaftReplicationTest, IsolatedFollowerCatchesUpAcrossManyBatchesAfterHeal) {
   MakeCluster(3);
   StartAll();
   auto found = WaitForLeader(AllIds());
@@ -395,7 +451,7 @@ TEST_F(RaftReplicationTest, IsolatedFollowerCatchesUpAfterHeal) {
   net_.Isolate(lagging);
 
   Applied expected;
-  for (uint64_t i = 1; i <= 5; ++i) {
+  for (uint64_t i = 1; i <= 200; ++i) {  // more than the leader's 64-entry batch
     std::string command = "cmd" + std::to_string(i);
     ASSERT_TRUE(nodes_[leader]->Propose(command).has_value());
     expected.emplace_back(i, command);
@@ -414,9 +470,11 @@ TEST_F(RaftReplicationTest, IsolatedLeaderEntryIsNeverAppliedAndIsOverwrittenAft
   MakeCluster(3);
   int old_leader = ElectAndCommitBase(1);
   net_.Isolate(old_leader);
-  auto stale = nodes_[old_leader]->Propose("stale");
-  ASSERT_TRUE(stale.has_value());
-  EXPECT_EQ(stale.value_or(0), 2u);
+  for (uint64_t i = 2; i <= 6; ++i) {
+    auto stale = nodes_[old_leader]->Propose("stale");
+    ASSERT_TRUE(stale.has_value());
+    EXPECT_EQ(stale.value_or(0), i);
+  }
 
   std::vector<int> others = Except(old_leader);
   auto next = WaitForLeader(others);
@@ -464,6 +522,9 @@ TEST_F(RaftReplicationTest, IsolatedLeaderEntryIsNeverAppliedAndIsOverwrittenAft
 TEST_F(RaftReplicationTest, ConcurrentProposesAreAppliedExactlyOnceInSameOrder) {
   constexpr int kThreads = 8;
   constexpr int kPerThread = 50;
+  config_.election_timeout_min = 300ms;  // wide timeouts: a loaded machine must not lose leadership
+  config_.election_timeout_max = 600ms;
+  config_.heartbeat_interval = 50ms;
   MakeCluster(3);
   StartAll();
   auto found = WaitForLeader(AllIds());
