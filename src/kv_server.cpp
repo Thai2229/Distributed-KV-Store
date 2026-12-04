@@ -6,8 +6,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -25,8 +27,6 @@ namespace {
 constexpr char kOpPut = 'P';
 constexpr char kOpDelete = 'D';
 constexpr std::size_t kHeaderBytes = 1 + 8 + 8 + 8;
-// A leader may batch several entries per AppendEntries.
-constexpr int kMaxMessageBytes = static_cast<int>(64 * kMaxCommandBytes);
 
 void PutU64(std::string& out, uint64_t value) {
   for (int shift = 0; shift < 64; shift += 8) {
@@ -77,8 +77,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   std::map<Id, Waiter*> waiters;
   uint64_t last_applied = 0;
   std::atomic<bool> stopped{false};
-  // Seeded from the clock so ids differ across restarts (old log entries carry old ids).
-  std::atomic<uint64_t> next_seq{static_cast<uint64_t>(Clock::now().time_since_epoch().count())};
+  // Random seed so ids differ across restarts (old log entries carry old ids).
+  std::atomic<uint64_t> next_seq{(static_cast<uint64_t>(std::random_device{}()) << 32) |
+                                 std::random_device{}()};
+  std::atomic<uint64_t> noop_term{0};  // last term a Get proposed a no-op for
   int port = 0;
   std::unique_ptr<GrpcTransport> transport;
   std::unique_ptr<RaftNode> node;
@@ -102,10 +104,12 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     {
       std::lock_guard lock(mutex);
       last_applied = index;
-      auto waiter = waiters.find(id);
-      if (decoded && waiter != waiters.end()) {
-        waiter->second->done = true;
-        waiter->second->existed = existed;
+      if (decoded) {
+        auto waiter = waiters.find(id);
+        if (waiter != waiters.end()) {
+          waiter->second->done = true;
+          waiter->second->existed = existed;
+        }
       }
     }
     cv.notify_all();
@@ -125,12 +129,13 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
                   bool& existed) {
     auto deadline = Clock::now() + config.request_timeout;
     Id id{static_cast<uint64_t>(config.id), next_seq++};
+    std::string command = Encode(op, id.first, id.second, key, value);  // may throw: before waiter
     Waiter waiter;
     {
       std::lock_guard lock(mutex);
       waiters[id] = &waiter;
     }
-    auto index = node->Propose(Encode(op, id.first, id.second, key, value));
+    auto index = node->Propose(std::move(command));
     std::unique_lock lock(mutex);
     bool woke = index.has_value() && cv.wait_until(lock, deadline, [&] {
       return waiter.done || stopped || last_applied >= *index;
@@ -220,7 +225,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       return grpc::Status::OK;
     }
     auto deadline = Clock::now() + config.request_timeout;
-    bool proposed_noop = false;
     while (!stopped) {
       auto remaining =
           std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
@@ -240,8 +244,13 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
         response->set_leader_address(LeaderAddress());
         return grpc::Status::OK;
       }
-      if (!proposed_noop) {  // ReadIndex needs an entry committed in the current term
-        proposed_noop = node->Propose("").has_value();
+      // ReadIndex needs an entry committed in the current term: one no-op per term, not per Get.
+      auto committed = node->EntryAt(node->CommitIndex());
+      if (!committed.has_value() || committed->term != node->Term()) {
+        uint64_t term = node->Term();
+        if (noop_term.exchange(term) != term) {
+          node->Propose("");
+        }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -279,6 +288,8 @@ KvServer::~KvServer() { Stop(); }
 void KvServer::Start() {
   auto& impl = *impl_;
   std::filesystem::create_directories(impl.config.data_dir);
+  std::filesystem::permissions(impl.config.data_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace);
   std::vector<int> peer_ids;
   peer_ids.reserve(impl.config.peers.size());
   for (const auto& peer : impl.config.peers) {
@@ -294,8 +305,11 @@ void KvServer::Start() {
   // No TLS/auth yet: plaintext listener.
   builder.AddListeningPort(impl.config.listen_address, grpc::InsecureServerCredentials(),
                            &impl.port);
-  builder.SetMaxReceiveMessageSize(kMaxMessageBytes);
-  builder.SetMaxSendMessageSize(kMaxMessageBytes);
+  grpc::ResourceQuota quota;
+  quota.SetMaxThreads(64);
+  builder.SetResourceQuota(quota);
+  builder.AddChannelArgument(GRPC_ARG_MAX_CONNECTION_IDLE_MS, 5 * 60 * 1000);
+  builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, 100);
   builder.RegisterService(static_cast<v1::RaftService::Service*>(&impl));
   builder.RegisterService(static_cast<v1::KvService::Service*>(&impl));
   impl.server = builder.BuildAndStart();

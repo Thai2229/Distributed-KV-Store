@@ -235,20 +235,20 @@ TEST_F(RaftReplicationTest, ConflictHintSkipsFollowersWholeTermRunNotLeadersTerm
   MakeCluster(3);
   ASSERT_TRUE(nodes_[0]
                   ->HandleAppendEntries(
-                      Append(3, 0, 0, {{1, "a"}, {3, "b"}, {3, "c"}, {2, "d"}, {2, "e"}, {2, "f"}}))
+                      Append(3, 0, 0, {{1, "a"}, {2, "b"}, {2, "c"}, {3, "d"}, {3, "e"}, {3, "f"}}))
                   .success);
   auto reply = nodes_[0]->HandleAppendEntries(Append(4, 6, 4, {}));
   EXPECT_FALSE(reply.success);
-  EXPECT_EQ(reply.conflict_index, 4u);  // first index of the follower's term-2 run
+  EXPECT_EQ(reply.conflict_index, 4u);  // first index of the follower's term-3 run
 }
 
-TEST_F(RaftReplicationTest, ConflictHintIsPrevIndexWhenFollowersTermRunIsOneEntry) {
+TEST_F(RaftReplicationTest, ConflictHintUsesFollowersTermNotLeadersTerm) {
   MakeCluster(3);
   ASSERT_TRUE(
-      nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{1, "a"}, {3, "b"}, {2, "c"}})).success);
+      nodes_[0]->HandleAppendEntries(Append(2, 0, 0, {{1, "a"}, {2, "b"}, {2, "c"}})).success);
   auto reply = nodes_[0]->HandleAppendEntries(Append(3, 3, 3, {}));
   EXPECT_FALSE(reply.success);
-  EXPECT_EQ(reply.conflict_index, 3u);  // index 2 already has the leader's term, so retry at 3
+  EXPECT_EQ(reply.conflict_index, 2u);  // the follower's term-2 run starts at index 2
 }
 
 TEST_F(RaftReplicationTest, StaleTermAppendEntriesIsRejectedAndChangesNothing) {

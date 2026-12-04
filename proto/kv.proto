@@ -43,6 +43,7 @@ service RaftService {
   rpc AppendEntries(AppendEntriesArgs) returns (AppendEntriesReply);
 }
 
+// TIMEOUT is indeterminate: the write may still commit later. Delete retries are not exactly-once.
 enum Code {
   OK = 0;
   NOT_LEADER = 1;

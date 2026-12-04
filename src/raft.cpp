@@ -1,6 +1,7 @@
 #include "kvstore/raft.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <future>
 #include <string>
@@ -109,6 +110,21 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   if (args.term < current_term_) {
     return {current_term_, false};
   }
+  // Validate before persisting or mutating anything.
+  uint64_t previous_term = 0;
+  if (args.prev_log_index > 0 && args.prev_log_index <= log_.size()) {
+    previous_term = log_[args.prev_log_index - 1].term;
+  }
+  for (std::size_t i = 0; i < args.entries.size(); ++i) {
+    uint64_t index = args.prev_log_index + 1 + i;
+    uint64_t term = args.entries[i].term;
+    // A conflict at or below commit_index_ is rejected; identical duplicates are fine.
+    if (term == 0 || term > args.term || term < previous_term ||
+        (index <= commit_index_ && (index > log_.size() || log_[index - 1].term != term))) {
+      return {current_term_, false};
+    }
+    previous_term = term;
+  }
   if (args.term > current_term_) {
     SetTermAndVote(args.term, -1);
   }
@@ -160,7 +176,7 @@ std::optional<uint64_t> RaftNode::Propose(std::string command) {
 std::optional<uint64_t> RaftNode::ReadIndex(std::chrono::milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;
   std::unique_lock lock(mutex_);
-  if (stop_ || role_ != Role::kLeader || commit_index_ < 1 ||
+  if (stop_ || role_ != Role::kLeader || commit_index_ < 1 || commit_index_ > log_.size() ||
       log_[commit_index_ - 1].term != current_term_) {
     return std::nullopt;
   }
@@ -226,7 +242,9 @@ void RaftNode::TruncateLog(uint64_t keep) {
 void RaftNode::ApplyLoop() {
   std::unique_lock lock(mutex_);
   while (true) {
-    apply_cv_.wait(lock, [this] { return stop_ || last_applied_ < commit_index_; });
+    apply_cv_.wait(lock, [this] {
+      return stop_ || (last_applied_ < commit_index_ && commit_index_ <= log_.size());
+    });
     if (stop_) {
       return;
     }
@@ -306,6 +324,10 @@ void RaftNode::Run() {
 }
 
 void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
+  if (current_term_ == UINT64_MAX) {  // no wraparound
+    ResetDeadline();
+    return;
+  }
   uint64_t term = current_term_ + 1;
   SetTermAndVote(term, id_);
   role_ = Role::kCandidate;
@@ -364,6 +386,14 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
     }
     auto first = log_.begin() + static_cast<std::ptrdiff_t>(prev);
     auto last = log_.begin() + static_cast<std::ptrdiff_t>(std::min(log_.size(), prev + kMaxBatch));
+    std::size_t bytes = 0;
+    for (auto it = first; it != last; ++it) {
+      if (it != first && bytes + it->command.size() > kMaxBatchBytes) {
+        last = it;
+        break;
+      }
+      bytes += it->command.size();
+    }
     args.entries.assign(first, last);
     sent.push_back(std::move(args));
   }
@@ -404,7 +434,7 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
       match_index_[i] = std::max(match_index_[i], sent[i].prev_log_index + sent[i].entries.size());
       next_index_[i] = match_index_[i] + 1;
     } else if (reply.has_value()) {
-      next_index_[i] = std::max<uint64_t>(1, reply->conflict_index);
+      next_index_[i] = std::clamp<uint64_t>(reply->conflict_index, 1, log_.size() + 1);
     }
   }
   if (acks * 2 > peers_.size() + 1) {

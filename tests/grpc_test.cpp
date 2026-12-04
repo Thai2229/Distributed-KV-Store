@@ -321,7 +321,9 @@ TEST_F(NodeTest, AppendEntriesWithOversizedCommandRejected) {
 
 TEST_F(NodeTest, AppendEntriesAtTheLimitsAccepted) {
   auto args = LeaderArgs(2);
-  args.add_entries()->set_command(std::string(kvstore::kMaxCommandBytes, 'x'));
+  auto* first = args.add_entries();
+  first->set_term(5);
+  first->set_command(std::string(kvstore::kMaxCommandBytes, 'x'));
   for (std::size_t i = 1; i < kvstore::kMaxAppendEntries; ++i) {
     args.add_entries()->set_term(5);
   }

@@ -28,6 +28,8 @@ struct ServerConfig {
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore
 // fed by Raft's ApplyFn.
+//  - TIMEOUT is indeterminate: the command may still commit and apply later. A retried Put is
+//    idempotent; a retried Delete is not exactly-once (its `existed` may differ).
 //  - Put proposes through Raft and answers OK only once the entry is applied locally AND is still
 //    the entry at that index (unique request id inside the command); otherwise UNAVAILABLE.
 //  - Get uses ReadIndex then reads the local store. If ReadIndex is not ready and this node is the

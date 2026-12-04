@@ -87,6 +87,13 @@ int main(int argc, char** argv) {
   sigaddset(&signals, SIGTERM);
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
+  if (!config.listen_address.starts_with("127.0.0.1:") &&
+      !config.listen_address.starts_with("localhost:") &&
+      !config.listen_address.starts_with("[::1]:")) {
+    std::cerr << "kvserver: warning: --listen " << config.listen_address
+              << " is not loopback; no TLS or authentication: bind to loopback or a trusted "
+                 "network\n";
+  }
   kvstore::KvServer server(config);
   try {
     server.Start();
