@@ -73,13 +73,13 @@ struct RaftConfig {
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 
-// Leader election. current_term and voted_for are persisted through Wal at state_path (last record
-// wins on replay) before any reply that depends on them. The internal mutex is never held while
-// calling the Transport.
+// Leader election and log replication. current_term and voted_for are persisted through Wal at
+// state_path (last record wins on replay) before any reply that depends on them. The internal mutex
+// is never held while calling the Transport.
 class RaftNode {
  public:
-  RaftNode(int id, std::vector<int> peers, Transport& transport, std::filesystem::path state_path,
-           RaftConfig config = {}, ApplyFn apply = {});
+  RaftNode(int id, std::vector<int> peers, Transport& transport,
+           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {});
   ~RaftNode();  // calls Stop()
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
@@ -107,6 +107,11 @@ class RaftNode {
   void Run();
   void Elect(std::unique_lock<std::mutex>& lock);
   void Heartbeat(std::unique_lock<std::mutex>& lock);
+  void ApplyLoop();
+  // Persist, then change the in-memory log. Caller holds mutex_.
+  void AppendEntry(LogEntry entry);
+  void TruncateLog(uint64_t keep);
+  uint64_t LastLogTerm() const;
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
@@ -116,15 +121,26 @@ class RaftNode {
   Transport& transport_;
   RaftConfig config_;
   Wal wal_;
+  Wal log_wal_;  // tagged entry/truncate records, next to state_path
+  ApplyFn apply_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
+  std::condition_variable apply_cv_;
   std::thread ticker_;
+  std::thread applier_;
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
   Role role_ = Role::kFollower;
   uint64_t current_term_ = 0;
   int voted_for_ = -1;
   int leader_id_ = -1;
+  std::vector<LogEntry> log_;  // log_[i] is index i + 1
+  uint64_t commit_index_ = 0;
+  uint64_t last_applied_ = 0;
+  std::vector<uint64_t> next_index_;   // per peers_ position
+  std::vector<uint64_t> match_index_;  // per peers_ position
+  std::chrono::steady_clock::time_point next_beat_;
+  bool kick_ = false;
   bool stop_ = false;
 };
 

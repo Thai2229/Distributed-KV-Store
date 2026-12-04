@@ -39,6 +39,7 @@ RequestVoteArgs VoteFor(uint64_t term, uint64_t last_index, uint64_t last_term) 
   return {term, 2, last_index, last_term};
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (index, term) are distinct
 bool EntryIs(const RaftNode& node, uint64_t index, uint64_t term, const std::string& command) {
   auto entry = node.EntryAt(index);
   return entry.has_value() && entry->term == term && entry->command == command;
@@ -224,7 +225,8 @@ TEST_F(RaftReplicationTest, RejectsWhenPrevLogIndexIsBeyondLog) {
 
 TEST_F(RaftReplicationTest, RejectsWhenPrevLogTermDiffersAndHintsAtOrBeforePrev) {
   MakeCluster(3);
-  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
   auto reply = nodes_[0]->HandleAppendEntries(Append(2, 3, 2, {{2, "x"}}));
   EXPECT_FALSE(reply.success);
   EXPECT_GE(reply.conflict_index, 1u);
@@ -250,7 +252,8 @@ TEST_F(RaftReplicationTest, AppendsEntriesAndReportsLastIndex) {
 
 TEST_F(RaftReplicationTest, ConflictingSuffixIsTruncatedAndReplaced) {
   MakeCluster(3);
-  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
   auto reply = nodes_[0]->HandleAppendEntries(Append(2, 1, 1, {{2, "x"}}));
   EXPECT_TRUE(reply.success);
   EXPECT_EQ(nodes_[0]->LastLogIndex(), 2u);
@@ -261,7 +264,8 @@ TEST_F(RaftReplicationTest, ConflictingSuffixIsTruncatedAndReplaced) {
 
 TEST_F(RaftReplicationTest, DuplicateAppendEntriesDoesNotTruncateLaterEntries) {
   MakeCluster(3);
-  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
   auto older = nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}}));
   EXPECT_TRUE(older.success);
   EXPECT_EQ(nodes_[0]->LastLogIndex(), 3u);
@@ -298,7 +302,8 @@ TEST_F(RaftReplicationTest, DeniesVoteToCandidateWithOlderLastLogTerm) {
 
 TEST_F(RaftReplicationTest, DeniesVoteToCandidateWithSameLastTermButShorterLog) {
   MakeCluster(3);
-  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(2, 0, 0, {{1, "a"}, {2, "b"}, {2, "c"}})).success);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(2, 0, 0, {{1, "a"}, {2, "b"}, {2, "c"}})).success);
   EXPECT_FALSE(nodes_[0]->HandleRequestVote(VoteFor(3, 2, 2)).granted);
 }
 
@@ -336,7 +341,8 @@ TEST_F(RaftReplicationTest, VoteAndLogSurviveRestartTogether) {
 
 TEST_F(RaftReplicationTest, TruncatedSuffixStaysTruncatedAfterRestart) {
   MakeCluster(3);
-  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
   ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(2, 1, 1, {{2, "x"}})).success);
   nodes_[0].reset();
   MakeNode(0);
@@ -444,10 +450,8 @@ TEST_F(RaftReplicationTest, IsolatedLeaderEntryIsNeverAppliedAndIsOverwrittenAft
     for (int id : others) {
       auto want = nodes_[new_leader]->EntryAt(index);
       auto got = nodes_[id]->EntryAt(index);
-      ASSERT_TRUE(want.has_value());
-      ASSERT_TRUE(got.has_value());
-      EXPECT_EQ(got->term, want->term);
-      EXPECT_EQ(got->command, want->command);
+      EXPECT_TRUE(want.has_value() && got.has_value() && got->term == want->term &&
+                  got->command == want->command);
     }
     auto want = nodes_[new_leader]->EntryAt(index);
     EXPECT_TRUE(want.has_value() && EntryIs(*nodes_[old_leader], index, want->term, want->command));
@@ -470,6 +474,7 @@ TEST_F(RaftReplicationTest, ConcurrentProposesAreAppliedExactlyOnceInSameOrder) 
   std::vector<std::pair<uint64_t, std::string>> proposed;
   std::atomic<int> failures{0};
   std::vector<std::thread> threads;
+  threads.reserve(kThreads);
   for (int t = 0; t < kThreads; ++t) {
     threads.emplace_back([&, t] {
       for (int i = 0; i < kPerThread; ++i) {
@@ -489,7 +494,7 @@ TEST_F(RaftReplicationTest, ConcurrentProposesAreAppliedExactlyOnceInSameOrder) 
   }
   ASSERT_EQ(failures.load(), 0);
 
-  constexpr size_t kTotal = kThreads * kPerThread;
+  constexpr size_t kTotal = static_cast<size_t>(kThreads) * kPerThread;
   std::sort(proposed.begin(), proposed.end());
   ASSERT_EQ(proposed.size(), kTotal);
   for (size_t i = 0; i < kTotal; ++i) {
