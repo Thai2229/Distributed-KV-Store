@@ -31,12 +31,13 @@ TEST(ThreadPool, RunsOnMultipleThreads) {
   std::atomic<int> arrived{0};
   std::vector<std::future<std::thread::id>> ids;
   ids.reserve(4);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   // Each task waits for all 4 to be running at once, so it only finishes if
   // they run concurrently on distinct threads.
   for (int i = 0; i < 4; ++i) {
-    ids.push_back(pool.Submit([&arrived] {
+    ids.push_back(pool.Submit([&arrived, deadline] {
       ++arrived;
-      while (arrived < 4) {
+      while (arrived < 4 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
       }
       return std::this_thread::get_id();
