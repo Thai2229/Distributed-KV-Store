@@ -71,6 +71,7 @@ void RaftNode::Stop() {
   }
   cv_.notify_all();
   apply_cv_.notify_all();
+  read_cv_.notify_all();
   if (ticker.joinable()) {
     ticker.join();
   }
@@ -89,6 +90,7 @@ RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
     role_ = Role::kFollower;
     leader_id_ = -1;
     ResetDeadline();
+    read_cv_.notify_all();
   }
   uint64_t last_log_term = LastLogTerm();
   uint64_t last_log_index = log_.size();
@@ -113,6 +115,7 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   role_ = Role::kFollower;
   leader_id_ = args.leader_id;
   ResetDeadline();
+  read_cv_.notify_all();
   if (args.prev_log_index > log_.size()) {
     return {current_term_, false, log_.size() + 1};
   }
@@ -152,6 +155,29 @@ std::optional<uint64_t> RaftNode::Propose(std::string command) {
   kick_ = true;
   cv_.notify_one();
   return log_.size();
+}
+
+std::optional<uint64_t> RaftNode::ReadIndex(std::chrono::milliseconds timeout) {
+  auto deadline = std::chrono::steady_clock::now() + timeout;
+  std::unique_lock lock(mutex_);
+  if (stop_ || role_ != Role::kLeader || commit_index_ < 1 ||
+      log_[commit_index_ - 1].term != current_term_) {
+    return std::nullopt;
+  }
+  uint64_t term = current_term_;
+  uint64_t read_index = commit_index_;
+  uint64_t want = round_ + 1;  // only a round started after this call confirms leadership
+  next_beat_ = std::chrono::steady_clock::now();
+  kick_ = true;
+  cv_.notify_one();
+  auto lost = [&] { return stop_ || role_ != Role::kLeader || current_term_ != term; };
+  bool done = read_cv_.wait_until(lock, deadline, [&] {
+    return lost() || (confirmed_round_ >= want && last_applied_ >= read_index);
+  });
+  if (!done || lost()) {
+    return std::nullopt;
+  }
+  return read_index;
 }
 
 uint64_t RaftNode::LastLogIndex() const {
@@ -201,7 +227,7 @@ void RaftNode::ApplyLoop() {
     if (stop_) {
       return;
     }
-    uint64_t index = ++last_applied_;
+    uint64_t index = last_applied_ + 1;
     std::string command = log_[index - 1].command;
     lock.unlock();
     if (apply_) {
@@ -209,6 +235,8 @@ void RaftNode::ApplyLoop() {
       apply_(index, command);
     }
     lock.lock();
+    last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
+    read_cv_.notify_all();
   }
 }
 
@@ -321,6 +349,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
 
 void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   uint64_t term = current_term_;
+  uint64_t round = ++round_;
   std::vector<AppendEntriesArgs> sent;
   sent.reserve(peers_.size());
   for (std::size_t i = 0; i < peers_.size(); ++i) {
@@ -353,6 +382,7 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   if (stop_ || current_term_ != term || role_ != Role::kLeader) {
     return;
   }
+  std::size_t acks = 1;
   for (std::size_t i = 0; i < replies.size(); ++i) {
     const auto& reply = replies[i];
     if (reply.has_value() && reply->term > current_term_) {
@@ -360,7 +390,11 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
       role_ = Role::kFollower;
       leader_id_ = -1;
       ResetDeadline();
+      read_cv_.notify_all();
       return;
+    }
+    if (reply.has_value()) {
+      ++acks;
     }
     if (reply.has_value() && reply->success) {
       match_index_[i] = std::max(match_index_[i], sent[i].prev_log_index + sent[i].entries.size());
@@ -368,6 +402,10 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
     } else if (reply.has_value()) {
       next_index_[i] = std::max<uint64_t>(1, reply->conflict_index);
     }
+  }
+  if (acks * 2 > peers_.size() + 1) {
+    confirmed_round_ = round;
+    read_cv_.notify_all();
   }
   // Only entries from the current term commit by counting replicas (paper section 5.4.2).
   for (uint64_t n = log_.size(); n > commit_index_ && log_[n - 1].term == current_term_; --n) {

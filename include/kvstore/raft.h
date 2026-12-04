@@ -140,6 +140,7 @@ class RaftNode {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable apply_cv_;
+  std::condition_variable read_cv_;  // ReadIndex waiters
   std::thread ticker_;
   std::thread applier_;
   std::mt19937 rng_;
@@ -151,6 +152,8 @@ class RaftNode {
   std::vector<LogEntry> log_;  // log_[i] is index i + 1
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
+  uint64_t round_ = 0;                 // heartbeat rounds started
+  uint64_t confirmed_round_ = 0;       // last round acked by a majority in its term
   std::vector<uint64_t> next_index_;   // per peers_ position
   std::vector<uint64_t> match_index_;  // per peers_ position
   std::chrono::steady_clock::time_point next_beat_;
