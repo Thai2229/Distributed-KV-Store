@@ -251,6 +251,33 @@ TEST_F(RaftReplicationTest, ConflictHintUsesFollowersTermNotLeadersTerm) {
   EXPECT_EQ(reply.conflict_index, 2u);  // the follower's term-2 run starts at index 2
 }
 
+TEST_F(RaftReplicationTest, NewLeaderWithStalePrevTermAdoptsTermAndGetsUsableHint) {
+  MakeCluster(3);
+  ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{1, "a"}, {3, "b"}})).success);
+  auto reply = nodes_[0]->HandleAppendEntries(Append(4, 2, 2, {{2, "y"}}));
+  EXPECT_FALSE(reply.success);
+  EXPECT_EQ(reply.term, 4u);
+  EXPECT_EQ(nodes_[0]->Term(), 4u);
+  EXPECT_EQ(nodes_[0]->LeaderId(), 1);
+  EXPECT_GE(reply.conflict_index, 1u);
+  EXPECT_LE(reply.conflict_index, 2u);
+
+  EXPECT_TRUE(nodes_[0]->HandleAppendEntries(Append(4, 1, 1, {{2, "x"}, {2, "y"}})).success);
+  EXPECT_EQ(nodes_[0]->LastLogIndex(), 3u);
+  EXPECT_TRUE(EntryIs(*nodes_[0], 1, 1, "a"));
+  EXPECT_TRUE(EntryIs(*nodes_[0], 2, 2, "x"));
+  EXPECT_TRUE(EntryIs(*nodes_[0], 3, 2, "y"));
+}
+
+TEST_F(RaftReplicationTest, ConflictHintForSingleEntryTermRunIsThatIndex) {
+  MakeCluster(3);
+  ASSERT_TRUE(
+      nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{1, "a"}, {2, "b"}, {3, "c"}})).success);
+  auto reply = nodes_[0]->HandleAppendEntries(Append(4, 3, 4, {}));
+  EXPECT_FALSE(reply.success);
+  EXPECT_EQ(reply.conflict_index, 3u);
+}
+
 TEST_F(RaftReplicationTest, StaleTermAppendEntriesIsRejectedAndChangesNothing) {
   MakeCluster(3);
   ASSERT_TRUE(nodes_[0]->HandleAppendEntries(Append(3, 0, 0, {{3, "a"}}, 1)).success);

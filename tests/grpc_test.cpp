@@ -126,10 +126,12 @@ class Cluster {
     }
     kvstore::ServerConfig config{i + 1, Address(i), peers, dir_ / std::to_string(i)};
     config.raft = kFast;
+    config.request_timeout = request_timeout;
     auto& server = servers_.at(static_cast<std::size_t>(i));
     server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
   }
+  std::chrono::milliseconds request_timeout{3000};
   void StartAll() {
     for (int i = 0; i < static_cast<int>(ports_.size()); ++i) {
       Start(i);
@@ -574,4 +576,94 @@ TEST_F(GrpcTest, ClusterLargeValuesReplicateToLaggingFollower) {
     }
   }
   EXPECT_EQ(big, 3);
+}
+
+TEST_F(GrpcTest, ClusterClientFloodIsCappedAndDoesNotStarveRaftOrStatus) {
+  constexpr int kGets = 70;
+  Cluster cluster(3, dir_);
+  cluster.request_timeout = 2000ms;
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  cluster.Stop((leader + 1) % 3);
+  cluster.Stop((leader + 2) % 3);
+  std::string addr = cluster.Address(leader);
+
+  std::vector<v1::Code> codes(kGets);
+  std::vector<std::chrono::milliseconds> took(kGets);
+  std::vector<std::thread> threads;
+  threads.reserve(kGets);
+  for (int t = 0; t < kGets; ++t) {
+    threads.emplace_back([&, t] {
+      auto start = std::chrono::steady_clock::now();
+      codes.at(static_cast<std::size_t>(t)) = Get(addr, "k").code();
+      took.at(static_cast<std::size_t>(t)) = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - start);
+    });
+  }
+  std::this_thread::sleep_for(500ms);  // the admitted Gets are now blocked
+
+  auto start = std::chrono::steady_clock::now();
+  v1::AppendEntriesArgs args;
+  args.set_term(0);
+  args.set_leader_id(((leader + 1) % 3) + 1);
+  v1::AppendEntriesReply reply;
+  auto raft_status = Rpc(addr, &v1::RaftService::Stub::AppendEntries, args, &reply);
+  EXPECT_TRUE(raft_status.ok()) << raft_status.error_message();
+  EXPECT_FALSE(reply.success());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+
+  start = std::chrono::steady_clock::now();
+  EXPECT_EQ(GetStatus(addr).code(), v1::OK);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  int rejected = 0;
+  for (std::size_t t = 0; t < kGets; ++t) {
+    if (codes.at(t) == v1::UNAVAILABLE) {
+      EXPECT_LT(took.at(t), 1000ms);
+      ++rejected;
+    } else {
+      EXPECT_TRUE(codes.at(t) == v1::TIMEOUT || codes.at(t) == v1::NOT_LEADER);
+    }
+  }
+  EXPECT_GE(rejected, kGets - static_cast<int>(kvstore::kMaxConcurrentClientRequests));
+}
+
+// ---- data dir permissions ----
+
+namespace {
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (data_dir, checked) are distinct paths
+std::filesystem::perms ModeAfterStart(const std::filesystem::path& data_dir,
+                                      const std::filesystem::path& checked) {
+  kvstore::KvServer server(kvstore::ServerConfig{1, "127.0.0.1:0", {}, data_dir});
+  server.Start();
+  return std::filesystem::status(checked).permissions() & std::filesystem::perms::all;
+}
+}  // namespace
+
+TEST_F(GrpcTest, StartLeavesExistingDataDirModeAlone) {
+  auto dir = dir_ / "existing";
+  std::filesystem::create_directories(dir);
+  std::filesystem::permissions(
+      dir, std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+               std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+               std::filesystem::perms::others_exec);
+  auto before = std::filesystem::status(dir).permissions();
+  EXPECT_EQ(ModeAfterStart(dir, dir), before);
+}
+
+TEST_F(GrpcTest, StartThroughSymlinkLeavesTargetModeAlone) {
+  auto target = dir_ / "target";
+  std::filesystem::create_directories(target);
+  std::filesystem::permissions(target, std::filesystem::perms::all);
+  std::filesystem::create_directory_symlink(target, dir_ / "link");
+  EXPECT_EQ(ModeAfterStart(dir_ / "link", target), std::filesystem::perms::all);
+}
+
+TEST_F(GrpcTest, StartCreatesMissingDataDirWithMode0700) {
+  auto dir = dir_ / "parent" / "leaf";
+  EXPECT_EQ(ModeAfterStart(dir, dir), std::filesystem::perms::owner_all);
 }

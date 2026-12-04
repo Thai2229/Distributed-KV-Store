@@ -15,6 +15,7 @@ inline constexpr std::size_t kMaxKeyBytes = 1024;
 inline constexpr std::size_t kMaxValueBytes = std::size_t{1024} * 1024;
 inline constexpr std::size_t kMaxAppendEntries = 1024;  // entries per AppendEntries
 inline constexpr std::size_t kMaxCommandBytes = kMaxValueBytes + kMaxKeyBytes + 64;
+constexpr std::size_t kMaxConcurrentClientRequests = 32;  // Put/Delete/Get in flight
 
 struct ServerConfig {
   int id;

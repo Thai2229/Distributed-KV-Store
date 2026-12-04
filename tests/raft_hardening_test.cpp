@@ -235,3 +235,28 @@ TEST_F(RaftHardeningTest, ReplicationBatchesStayWithinByteBudget) {
   }
   ExpectCommitWithinLog(*node_);
 }
+
+TEST_F(RaftHardeningTest, HugePrevLogIndexIsRejectedWithoutWrappingOrChangingTheLog) {
+  const std::vector<AppendEntriesArgs> huge = {
+      Append(1, kMax, 1, {{1, "a"}}),
+      Append(1, kMax - 1, 1, {{1, "a"}, {1, "b"}, {1, "c"}}),
+      Append(1, kMax, 1, {}),
+  };
+  for (std::size_t seeded = 0; seeded < 2; ++seeded) {
+    for (std::size_t i = 0; i < huge.size(); ++i) {
+      SCOPED_TRACE(std::to_string(seeded) + "/" + std::to_string(i));
+      auto node = MakeNode();
+      if (seeded == 1) {
+        ASSERT_TRUE(
+            node->HandleAppendEntries(Append(1, 0, 0, {{1, "a"}, {1, "b"}, {1, "c"}})).success);
+      }
+      uint64_t last = node->LastLogIndex();
+      EXPECT_FALSE(node->HandleAppendEntries(huge[i]).success);
+      EXPECT_EQ(node->LastLogIndex(), last);
+      EXPECT_EQ(node->CommitIndex(), 0U);
+      for (uint64_t index = 1; index <= last; ++index) {
+        EXPECT_EQ(node->EntryAt(index).value_or(LogEntry{9, ""}).term, 1U);
+      }
+    }
+  }
+}
