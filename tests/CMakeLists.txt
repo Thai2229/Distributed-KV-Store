@@ -5,6 +5,10 @@ target_link_libraries(kvstore_tests PRIVATE kvstore_core GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(kvstore_tests)
 
+add_executable(raft_hardening_tests raft_hardening_test.cpp)
+target_link_libraries(raft_hardening_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(raft_hardening_tests PROPERTIES TIMEOUT 120)
+
 add_executable(grpc_tests grpc_test.cpp)
 target_link_libraries(grpc_tests PRIVATE kvstore_core GTest::gtest_main)
 gtest_discover_tests(grpc_tests PROPERTIES TIMEOUT 300)

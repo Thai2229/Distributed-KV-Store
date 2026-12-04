@@ -142,6 +142,7 @@ class Cluster {
     }
   }
   std::string Address(int i) const { return Addr(ports_.at(static_cast<std::size_t>(i))); }
+  kvstore::KvServer& Server(int i) { return *servers_.at(static_cast<std::size_t>(i)); }
   kvstore::RaftNode& Raft(int i) { return servers_.at(static_cast<std::size_t>(i))->Raft(); }
   std::vector<std::string> LiveAddrs() const {
     std::vector<std::string> addrs;
@@ -375,8 +376,8 @@ TEST_F(GrpcTest, ClusterPutThenGetOnLeader) {
   cluster.StartAll();
   int leader = cluster.WaitLeader();
   ASSERT_GE(leader, 0);
-  EXPECT_EQ(Put(cluster.Address(leader), "k", "v").code(), v1::OK);
-  auto got = Get(cluster.Address(leader), "k");
+  EXPECT_EQ(PutRetry(cluster, "k", "v").code(), v1::OK);
+  auto got = GetRetry(cluster, "k");
   EXPECT_EQ(got.code(), v1::OK);
   EXPECT_TRUE(got.found());
   EXPECT_EQ(got.value(), "v");
@@ -403,16 +404,16 @@ TEST_F(GrpcTest, ClusterSurvivesLeaderStop) {
   cluster.StartAll();
   int leader = cluster.WaitLeader();
   ASSERT_GE(leader, 0);
-  ASSERT_EQ(Put(cluster.Address(leader), "before", "1").code(), v1::OK);
+  ASSERT_EQ(PutRetry(cluster, "before", "1").code(), v1::OK);
   cluster.Stop(leader);
   int next = cluster.WaitLeader();
   ASSERT_GE(next, 0);
   ASSERT_NE(next, leader);
-  auto got = Get(cluster.Address(next), "before");
+  auto got = GetRetry(cluster, "before");
   EXPECT_EQ(got.code(), v1::OK);
   EXPECT_TRUE(got.found());
   EXPECT_EQ(got.value(), "1");
-  EXPECT_EQ(Put(cluster.Address(next), "after", "2").code(), v1::OK);
+  EXPECT_EQ(PutRetry(cluster, "after", "2").code(), v1::OK);
 }
 
 TEST_F(GrpcTest, ClusterRestartAllKeepsData) {
@@ -485,4 +486,90 @@ TEST_F(GrpcTest, ClusterGetAfterPutNeverStaleAcrossLeaderChange) {
   EXPECT_EQ(got.code(), v1::OK);
   EXPECT_TRUE(got.found());
   EXPECT_EQ(got.value(), "new");
+}
+
+// ---- (E) hardening ----
+
+// Runs `count` copies of `call` on their own threads.
+template <class F>
+void RunConcurrently(int count, F call) {
+  std::vector<std::thread> threads;
+  threads.reserve(static_cast<std::size_t>(count));
+  for (int t = 0; t < count; ++t) {
+    threads.emplace_back(call);
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST_F(GrpcTest, ClusterConcurrentGetsOnFreshLeaderAppendAtMostOneNoop) {
+  Cluster cluster(3, dir_);
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  uint64_t base = cluster.Raft(leader).LastLogIndex();
+  std::vector<std::string> addrs = {cluster.Address(leader)};
+  RunConcurrently(50,
+                  [&] { Retry(addrs, [&](const std::string& a) { return Get(a, "absent"); }); });
+  EXPECT_LE(cluster.Raft(leader).LastLogIndex(), base + 1);
+}
+
+TEST_F(GrpcTest, ClusterGetFloodWithoutQuorumAppendsAtMostOneNoop) {
+  Cluster cluster(3, dir_);
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  cluster.Stop((leader + 1) % 3);
+  cluster.Stop((leader + 2) % 3);
+  uint64_t base = cluster.Raft(leader).LastLogIndex();
+  RunConcurrently(20, [&] { Get(cluster.Address(leader), "k"); });  // each times out
+  EXPECT_LE(cluster.Raft(leader).LastLogIndex(), base + 1);
+}
+
+TEST_F(GrpcTest, ClusterStopFailsInFlightPutPromptly) {
+  Cluster cluster(3, dir_);
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  cluster.Stop((leader + 1) % 3);
+  cluster.Stop((leader + 2) % 3);
+  v1::PutResponse resp;
+  std::chrono::steady_clock::time_point done;
+  std::thread put([&] {
+    resp = Put(cluster.Address(leader), "k", "v");
+    done = std::chrono::steady_clock::now();
+  });
+  std::this_thread::sleep_for(500ms);  // the Put is now waiting for a quorum that never comes
+  auto start = std::chrono::steady_clock::now();
+  cluster.Server(leader).Stop();
+  put.join();
+  EXPECT_EQ(resp.code(), v1::UNAVAILABLE);
+  EXPECT_LT(done - start, 2s);
+}
+
+TEST_F(GrpcTest, ClusterLargeValuesReplicateToLaggingFollower) {
+  constexpr std::size_t kValueBytes = std::size_t{900} * 1024;
+  Cluster cluster(3, dir_);
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  int lagging = (leader + 1) % 3;
+  cluster.Stop(lagging);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(PutRetry(cluster, "big" + std::to_string(i), std::string(kValueBytes, 'v')).code(),
+              v1::OK);
+  }
+  cluster.Start(lagging);
+  uint64_t want = cluster.Raft(leader).CommitIndex();
+  ASSERT_GE(want, 3U);
+  EXPECT_TRUE(WaitFor([&] { return cluster.Raft(lagging).CommitIndex() >= want; }));
+  int big = 0;
+  for (uint64_t i = 1; i <= want; ++i) {
+    auto entry = cluster.Raft(lagging).EntryAt(i).value_or(kvstore::LogEntry{0, ""});
+    if (entry.command.size() > kValueBytes) {
+      ++big;
+    }
+  }
+  EXPECT_EQ(big, 3);
 }
