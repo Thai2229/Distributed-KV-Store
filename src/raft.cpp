@@ -167,7 +167,10 @@ std::optional<uint64_t> RaftNode::ReadIndex(std::chrono::milliseconds timeout) {
   uint64_t term = current_term_;
   uint64_t read_index = commit_index_;
   uint64_t want = round_ + 1;  // only a round started after this call confirms leadership
-  next_beat_ = std::chrono::steady_clock::now();
+  // Min gap between round starts: concurrent readers share a round instead of spinning back-to-back
+  // rounds (one thread per peer each); a read waits at most ~gap extra.
+  auto gap = std::max(config_.heartbeat_interval / 10, std::chrono::milliseconds(1));
+  next_beat_ = std::max(std::chrono::steady_clock::now(), last_round_start_ + gap);
   kick_ = true;
   cv_.notify_one();
   auto lost = [&] { return stop_ || role_ != Role::kLeader || current_term_ != term; };
@@ -350,6 +353,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
 void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   uint64_t term = current_term_;
   uint64_t round = ++round_;
+  last_round_start_ = std::chrono::steady_clock::now();
   std::vector<AppendEntriesArgs> sent;
   sent.reserve(peers_.size());
   for (std::size_t i = 0; i < peers_.size(); ++i) {

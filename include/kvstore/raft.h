@@ -157,6 +157,7 @@ class RaftNode {
   std::vector<uint64_t> next_index_;   // per peers_ position
   std::vector<uint64_t> match_index_;  // per peers_ position
   std::chrono::steady_clock::time_point next_beat_;
+  std::chrono::steady_clock::time_point last_round_start_;
   bool kick_ = false;
   bool stop_ = false;
 };
