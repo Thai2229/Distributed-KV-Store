@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -115,4 +116,40 @@ TEST_F(WalTest, ConcurrentAppendsStayIntact) {
   Records got = wal.Replay();
   EXPECT_EQ(got.size(), 800u);
   EXPECT_EQ(std::set<std::string>(got.begin(), got.end()).size(), 800u);
+}
+
+TEST_F(WalTest, OversizeRecordThrowsAndWalStaysUsable) {
+  Wal wal(path_);
+  EXPECT_THROW(wal.Append(std::string((64u << 20) + 1, 'x')), std::runtime_error);
+  wal.Append("ok");
+  EXPECT_EQ(wal.Replay(), (Records{"ok"}));
+}
+
+TEST_F(WalTest, HeaderLengthOverCapIsBadTail) {
+  {
+    Wal wal(path_);
+    wal.Append("good");
+  }
+  {
+    std::ofstream f(path_, std::ios::binary | std::ios::app);
+    const unsigned char header[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0};
+    f.write(reinterpret_cast<const char*>(header), sizeof(header));
+  }
+  Wal wal(path_);
+  EXPECT_EQ(wal.Replay(), (Records{"good"}));
+  EXPECT_EQ(std::filesystem::file_size(path_), 12u);
+}
+
+TEST_F(WalTest, OpenSymlinkThrows) {
+  std::filesystem::path target = path_.string() + "_target";
+  std::ofstream(target).put('x');
+  std::filesystem::create_symlink(target, path_);
+  EXPECT_THROW(Wal{path_}, std::runtime_error);
+  std::filesystem::remove(path_);
+  std::filesystem::remove(target);
+}
+
+TEST_F(WalTest, OpenDirectoryThrows) {
+  std::filesystem::create_directory(path_);
+  EXPECT_THROW(Wal{path_}, std::runtime_error);
 }
