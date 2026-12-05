@@ -174,7 +174,8 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       return {grpc::StatusCode::INVALID_ARGUMENT, "unknown candidate"};
     }
     auto result = node->HandleRequestVote({request->term(), request->candidate_id(),
-                                           request->last_log_index(), request->last_log_term()});
+                                           request->last_log_index(), request->last_log_term(),
+                                           request->pre_vote()});
     reply->set_term(result.term);
     reply->set_granted(result.granted);
     return grpc::Status::OK;
