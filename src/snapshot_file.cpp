@@ -15,7 +15,6 @@ namespace kvstore {
 namespace {
 
 constexpr std::size_t kHeader = 4 + 4 + 8 + 8 + 8 + 4;
-constexpr std::uint64_t kMaxSnapshotBytes = std::uint64_t{1} << 30;
 
 [[noreturn]] void Fail(const std::string& what) {
   throw std::runtime_error(what + ": " + std::strerror(errno));

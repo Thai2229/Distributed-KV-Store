@@ -1,11 +1,15 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <sstream>
@@ -14,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "kvstore/crc32.h"
 #include "kvstore/kv_server.h"
 #include "kvstore/kv_store.h"
 #include "kvstore/snapshot_file.h"
@@ -196,6 +201,21 @@ TEST_F(KvSnapshotMalformed, HugeCountIsRejectedWithoutGiantAllocation) {
   ExpectRejectedAndIntact(U64(std::uint64_t{1} << 40));
 }
 
+TEST_F(KvSnapshotMalformed, CountAboveMaxEntriesIsRejectedEvenWithEnoughBytes) {
+  const std::uint64_t count = kvstore::kMaxSnapshotEntries + 1;
+  std::string data = U64(count);
+  data.reserve(8 + count * 12);
+  for (std::uint64_t i = 0; i < count; ++i) {
+    data += U32(4) + U32(static_cast<std::uint32_t>(i + 1)) + U32(0);
+  }
+  ExpectRejectedAndIntact(data);
+}
+
+TEST_F(KvSnapshotMalformed, EmptyKeyIsRejected) {
+  ExpectRejectedAndIntact(U64(1) + U32(0) + U32(1) + "v");
+  ExpectRejectedAndIntact(U64(2) + U32(1) + "a" + U32(0) + U32(0) + U32(0));
+}
+
 TEST_F(KvSnapshotMalformed, CountLargerThanEntriesPresent) {
   ExpectRejectedAndIntact(U64(2) + U32(1) + "a" + U32(1) + "b");
 }
@@ -363,6 +383,8 @@ TEST_F(SnapshotFileTest, LayoutMatchesSpec) {
   EXPECT_EQ(raw.substr(8, 8), U64(5));
   EXPECT_EQ(raw.substr(16, 8), U64(6));
   EXPECT_EQ(raw.substr(24, 8), U64(3));
+  // crc covers the 28 header bytes before the crc field, then the data.
+  EXPECT_EQ(raw.substr(32, 4), U32(kvstore::Crc32(raw.substr(0, 32) + "abc")));
   EXPECT_EQ(raw.substr(kSnapHeader), "abc");
 }
 
@@ -433,7 +455,7 @@ TEST_F(SnapshotFileTest, TrailingGarbageThrows) {
 TEST_F(SnapshotFileTest, DataLenOverCapThrowsWithoutAllocating) {
   kvstore::WriteSnapshotFile(path, 1, 1, "payload");
   std::string raw = ReadAll(path);
-  raw.replace(24, 8, U64((std::uint64_t{1} << 30) + 1));
+  raw.replace(24, 8, U64(kvstore::kMaxSnapshotBytes + 1));
   WriteAll(path, raw);
   EXPECT_THROW(kvstore::ReadSnapshotFile(path), std::runtime_error);
   raw.replace(24, 8, U64(~std::uint64_t{0}));
@@ -486,9 +508,12 @@ TEST_F(SnapshotFileTest, SymlinkAtTmpIsNotFollowed) {
   fs::path victim = dir / "victim";
   WriteAll(victim, "precious");
   fs::create_symlink(victim, tmp);
-  EXPECT_THROW(kvstore::WriteSnapshotFile(path, 1, 1, "x"), std::runtime_error);
+  EXPECT_NO_THROW(kvstore::WriteSnapshotFile(path, 1, 1, "x"));
   EXPECT_EQ(ReadAll(victim), "precious");
-  EXPECT_FALSE(fs::exists(path));
+  EXPECT_FALSE(fs::is_symlink(tmp));
+  auto snap = kvstore::ReadSnapshotFile(path);
+  ASSERT_TRUE(snap.has_value());
+  EXPECT_EQ(snap->data, "x");
 }
 
 TEST_F(SnapshotFileTest, SymlinkAtPathIsNotFollowedOnRead) {
@@ -512,4 +537,96 @@ TEST_F(SnapshotFileTest, WriteOverSymlinkAtPathReplacesLinkNotTarget) {
 
 TEST_F(SnapshotFileTest, WriteToMissingDirectoryThrows) {
   EXPECT_THROW(kvstore::WriteSnapshotFile(dir / "nope" / "s.bin", 1, 1, "x"), std::runtime_error);
+}
+
+TEST_F(SnapshotFileTest, HardlinkAtTmpDoesNotModifyVictim) {
+  fs::path victim = dir / "victim";
+  WriteAll(victim, "precious content");
+  fs::create_hard_link(victim, tmp);
+  kvstore::WriteSnapshotFile(path, 9, 4, "fresh");
+  EXPECT_EQ(ReadAll(victim), "precious content");
+  auto snap = kvstore::ReadSnapshotFile(path);
+  ASSERT_TRUE(snap.has_value());
+  EXPECT_EQ(snap->last_index, 9u);
+  EXPECT_EQ(snap->data, "fresh");
+}
+
+TEST_F(SnapshotFileTest, StaleTmpWithLooseModeDoesNotLeakIntoFinalMode) {
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT, 0666);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::fchmod(fd, 0666), 0);
+  ::close(fd);
+  kvstore::WriteSnapshotFile(path, 1, 1, "x");
+  struct stat st;
+  ASSERT_EQ(::stat(path.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 07777, 0600u);
+}
+
+TEST_F(SnapshotFileTest, OversizedDataThrowsBeforeTouchingAnyFile) {
+  kvstore::WriteSnapshotFile(path, 1, 1, "old");
+  std::string before = ReadAll(path);
+  std::string big(kvstore::kMaxSnapshotBytes + 1, 'x');
+  EXPECT_THROW(kvstore::WriteSnapshotFile(path, 2, 2, big), std::runtime_error);
+  EXPECT_FALSE(fs::exists(tmp));
+  EXPECT_EQ(ReadAll(path), before);
+  auto snap = kvstore::ReadSnapshotFile(path);
+  ASSERT_TRUE(snap.has_value());
+  EXPECT_EQ(snap->data, "old");
+}
+
+TEST_F(SnapshotFileTest, OversizedDataLeavesMissingPathMissing) {
+  std::string big(kvstore::kMaxSnapshotBytes + 1, 'x');
+  EXPECT_THROW(kvstore::WriteSnapshotFile(path, 2, 2, big), std::runtime_error);
+  EXPECT_FALSE(fs::exists(path));
+  EXPECT_FALSE(fs::exists(tmp));
+}
+
+TEST_F(SnapshotFileTest, FlippingAnyBitOfLastIndexOrLastTermThrows) {
+  kvstore::WriteSnapshotFile(path, 0x0102030405060708ull, 0x1112131415161718ull, "payload");
+  std::string good = ReadAll(path);
+  for (std::size_t i = 8; i < 24; ++i) {
+    for (int bit = 0; bit < 8; ++bit) {
+      std::string bad = good;
+      bad[i] = static_cast<char>(bad[i] ^ (1 << bit));
+      WriteAll(path, bad);
+      EXPECT_THROW(kvstore::ReadSnapshotFile(path), std::runtime_error)
+          << "byte " << i << " bit " << bit;
+    }
+  }
+}
+
+TEST_F(SnapshotFileTest, ReadingFifoThrowsPromptlyInsteadOfHanging) {
+  ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
+  std::promise<bool> done;
+  std::future<bool> result = done.get_future();
+  std::thread t([&] {
+    bool threw = false;
+    try {
+      kvstore::ReadSnapshotFile(path);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    } catch (...) {
+    }
+    done.set_value(threw);
+  });
+  bool finished = result.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!finished) {
+    // Unblock the stuck reader by opening the writer end, then close it so it sees EOF.
+    for (int i = 0; i < 100; ++i) {
+      int wfd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK);
+      if (wfd >= 0) {
+        ::close(wfd);
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  t.join();
+  EXPECT_TRUE(finished) << "ReadSnapshotFile hung on a FIFO";
+  EXPECT_TRUE(result.get());
+}
+
+TEST_F(SnapshotFileTest, ReadingDirectoryOrDeviceThrows) {
+  EXPECT_THROW(kvstore::ReadSnapshotFile(dir), std::runtime_error);
+  EXPECT_THROW(kvstore::ReadSnapshotFile("/dev/null"), std::runtime_error);
 }

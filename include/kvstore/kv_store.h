@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -8,6 +9,8 @@
 #include <unordered_map>
 
 namespace kvstore {
+
+constexpr std::uint64_t kMaxSnapshotEntries = 4'000'000;
 
 class KvStore {
  public:
