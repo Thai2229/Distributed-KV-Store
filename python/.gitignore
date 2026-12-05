@@ -1,0 +1,4 @@
+__pycache__/
+_gen/
+.pytest_cache/
+.ruff_cache/

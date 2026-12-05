@@ -35,6 +35,13 @@ Without Docker, start `kvserver` three times, for example `kvserver --id 1 --lis
 
 `kvctl` exit codes: 0 success (deleting a missing key prints `not found` and still exits 0), 1 the operation failed or no node was reachable, 2 usage error, 3 `get` found no such key.
 
+## Python client
+
+`python/kvclient` is a small Python client with the same behaviour as the C++ `KvClient`: it follows NOT_LEADER redirects, retries on UNAVAILABLE and TIMEOUT, and bounds each call with a deadline. A put that ends in a timeout is indeterminate, it may still commit.
+Install with `pip install -r python/requirements.txt`, then `cd python && python gen_stubs.py` generates the gRPC stubs from `proto/kv.proto` (they are not committed).
+`python -m kvclient --endpoints a:50051,b:50051 put|get|delete|status` uses the same exit codes as `kvctl`.
+Requires Python 3.10 or newer (CI runs 3.12). Run `python -m pytest python/tests`. Set `KV_BUILD_DIR` to a build directory with `kvserver` to also run the 3-node integration test.
+
 ## Benchmark and chaos test
 
 ```bash
