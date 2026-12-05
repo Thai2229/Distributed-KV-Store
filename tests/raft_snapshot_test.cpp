@@ -350,6 +350,93 @@ TEST_F(RaftSnapshotTest, NoHooksAtAllNeverCompacts) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Compaction failure is not fatal
+
+TEST_F(RaftSnapshotTest, TakeThrowingOnceKeepsNodeAliveAndRetriesAfterAnotherThreshold) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  std::atomic<int> calls{0};
+  SnapshotHooks hooks = machine.Hooks();
+  auto inner = hooks.take;
+  hooks.take = [&calls, inner] {
+    if (calls++ == 0) {
+      throw std::runtime_error("take failed once");
+    }
+    return inner();
+  };
+  auto node = Open(state, machine, 5, std::move(hooks));
+  node->Start();
+  ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+  ProposeRange(*node, 1, 9);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 9; }));
+  EXPECT_EQ(calls.load(), 1);  // no retry before another threshold of entries
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_FALSE(fs::exists(SnapPath(state)));
+  EXPECT_TRUE(node->EntryAt(1).has_value());
+  ProposeRange(*node, 10, 12);
+  EXPECT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 10 && machine.AppliedCount() == 12; }));
+  EXPECT_EQ(calls.load(), 2);
+  EXPECT_EQ(machine.Taken(), (std::vector<uint64_t>{10}));
+  EXPECT_EQ(ReadSnap(state).last_index, 10U);
+  Applied want;
+  for (uint64_t i = 1; i <= 12; ++i) {
+    want.emplace_back(i, Cmd(i));
+  }
+  EXPECT_EQ(machine.Log(), want);
+  EXPECT_EQ(node->GetRole(), Role::kLeader);
+}
+
+TEST_F(RaftSnapshotTest, SnapshotOverSizeLimitIsSkippedWithoutTouchingFilesOrLog) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  std::atomic<int> calls{0};
+  SnapshotHooks hooks = machine.Hooks();
+  hooks.take = [&calls] {
+    ++calls;
+    return std::string(kvstore::kMaxSnapshotBytes + 1, 'x');
+  };
+  auto node = Open(state, machine, 5, std::move(hooks));
+  node->Start();
+  ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+  ProposeRange(*node, 1, 7);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 7; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(calls.load(), 1);
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_FALSE(fs::exists(SnapPath(state)));
+  EXPECT_FALSE(fs::exists(SnapPath(state).string() + ".tmp"));
+  EXPECT_EQ(node->LastLogIndex(), 7U);
+  for (uint64_t i = 1; i <= 7; ++i) {
+    EXPECT_EQ(node->EntryAt(i).value_or(LogEntry{0, ""}).command, Cmd(i)) << i;
+  }
+  EXPECT_EQ(node->GetRole(), Role::kLeader);
+  EXPECT_EQ(node->Propose(Cmd(8)).value_or(0), 8U);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 8; }));
+}
+
+TEST_F(RaftSnapshotTest, AlwaysThrowingTakeIsCalledAtMostOncePerThresholdEntries) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  std::atomic<int> calls{0};
+  SnapshotHooks hooks = machine.Hooks();
+  hooks.take = [&calls]() -> std::string {
+    ++calls;
+    throw std::runtime_error("take always fails");
+  };
+  auto node = Open(state, machine, 5, std::move(hooks));
+  node->Start();
+  ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+  ProposeRange(*node, 1, 23);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 23; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_GE(calls.load(), 1);
+  EXPECT_LE(calls.load(), 4);  // 23 entries / threshold 5
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_FALSE(fs::exists(SnapPath(state)));
+  EXPECT_EQ(node->LastLogIndex(), 23U);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Restart
 
 TEST_F(RaftSnapshotTest, RestartRestoresSnapshotAndAppliesOnlyLaterEntries) {

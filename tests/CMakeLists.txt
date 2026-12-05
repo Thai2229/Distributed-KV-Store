@@ -33,3 +33,7 @@ target_compile_definitions(kvctl_process_test PRIVATE KVSERVER_BINARY="$<TARGET_
                                                       KVCTL_BINARY="$<TARGET_FILE:kvctl>")
 add_dependencies(kvctl_process_test kvserver kvctl)
 gtest_discover_tests(kvctl_process_test PROPERTIES TIMEOUT 120)
+
+add_executable(kvserver_snapshot_tests kvserver_snapshot_test.cpp)
+target_link_libraries(kvserver_snapshot_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(kvserver_snapshot_tests PROPERTIES TIMEOUT 120)

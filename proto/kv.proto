@@ -37,11 +37,31 @@ message AppendEntriesReply {
   uint64 conflict_index = 3;
 }
 
+// Mirrors kvstore::InstallSnapshotArgs / InstallSnapshotReply. One chunk of a snapshot.
+message InstallSnapshotArgs {
+  uint64 term = 1;
+  int32 leader_id = 2;
+  uint64 last_included_index = 3;
+  uint64 last_included_term = 4;
+  uint64 offset = 5;
+  bytes data = 6;
+  bool done = 7;
+  uint64 total_size = 8;
+  uint32 data_crc = 9;
+}
+
+message InstallSnapshotReply {
+  uint64 term = 1;
+  bool success = 2;
+}
+
 // Handlers answer INVALID_ARGUMENT for a candidate_id/leader_id that is not a cluster member, more
-// than 1024 entries, or a command larger than 1 MiB + 1024 + 64 bytes.
+// than 1024 entries, a command larger than 1 MiB + 1024 + 64 bytes, or a snapshot chunk larger
+// than 1 MiB.
 service RaftService {
   rpc RequestVote(RequestVoteArgs) returns (RequestVoteReply);
   rpc AppendEntries(AppendEntriesArgs) returns (AppendEntriesReply);
+  rpc InstallSnapshot(InstallSnapshotArgs) returns (InstallSnapshotReply);
 }
 
 // TIMEOUT is indeterminate: the write may still commit later. Delete retries are not exactly-once.
