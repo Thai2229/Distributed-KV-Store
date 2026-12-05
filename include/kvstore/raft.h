@@ -104,6 +104,19 @@ class RaftNode {
   uint64_t CommitIndex() const;
   std::optional<LogEntry> EntryAt(uint64_t index) const;
 
+  // Linearizable read barrier (Raft ReadIndex). Only a leader returns a value. It
+  //  1. requires that the leader has already committed an entry from its CURRENT term, otherwise it
+  //     returns nullopt (not ready: the caller retries or proposes a no-op command; no no-op entry
+  //     is appended automatically),
+  //  2. records read_index = commit_index,
+  //  3. confirms it is still leader with a heartbeat round started AFTER this call and acknowledged
+  //     by a majority in the same term,
+  //  4. waits until the applier has applied at least read_index, then returns read_index.
+  // Returns nullopt if not leader, leadership is lost or the term changes while waiting, a majority
+  // is unreachable, or `timeout` expires. After a value is returned, a state machine that has
+  // applied up to read_index (via ApplyFn) is a linearizable view.
+  std::optional<uint64_t> ReadIndex(std::chrono::milliseconds timeout = std::chrono::seconds(1));
+
  private:
   void Run();
   void Elect(std::unique_lock<std::mutex>& lock);
@@ -127,6 +140,7 @@ class RaftNode {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable apply_cv_;
+  std::condition_variable read_cv_;  // ReadIndex waiters
   std::thread ticker_;
   std::thread applier_;
   std::mt19937 rng_;
@@ -138,9 +152,12 @@ class RaftNode {
   std::vector<LogEntry> log_;  // log_[i] is index i + 1
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
+  uint64_t round_ = 0;                 // heartbeat rounds started
+  uint64_t confirmed_round_ = 0;       // last round acked by a majority in its term
   std::vector<uint64_t> next_index_;   // per peers_ position
   std::vector<uint64_t> match_index_;  // per peers_ position
   std::chrono::steady_clock::time_point next_beat_;
+  std::chrono::steady_clock::time_point last_round_start_;
   bool kick_ = false;
   bool stop_ = false;
 };
