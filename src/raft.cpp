@@ -363,14 +363,13 @@ bool RaftNode::PreVote(std::unique_lock<std::mutex>& lock) {
   }
   std::size_t votes = 1;
   for (const auto& reply : replies) {
-    if (reply.has_value() && reply->term > current_term_) {
+    if (reply.has_value() && reply->granted) {
+      ++votes;
+    } else if (reply.has_value() && reply->term > current_term_) {  // granted replies need no term
       SetTermAndVote(reply->term, -1);
       role_ = Role::kFollower;
       ResetDeadline();
       return false;
-    }
-    if (reply.has_value() && reply->granted) {
-      ++votes;
     }
   }
   if (votes * 2 > peers_.size() + 1) {
