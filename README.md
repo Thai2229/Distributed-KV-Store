@@ -55,7 +55,7 @@ Every write waits for an fsync on a majority, so this is bounded by disk latency
 - No TLS or peer authentication.
 - No snapshots or log compaction, so the log and restart time grow without bound.
 - The commit index is not persisted, and membership is fixed at startup.
-- No Raft pre-vote: a node rejoining after a restart can trigger extra elections (seen in the Docker run, no data lost).
+- Pre-vote stops a restarted or partitioned honest node from disrupting a healthy leader. It does not stop a malicious peer: a forged real vote can still depose a leader or push a node to the maximum term. During a rolling upgrade, an old node treats a pre-vote as a real vote, so upgrade all nodes together.
 
 ## Mapping to the Collins Aerospace posting
 
