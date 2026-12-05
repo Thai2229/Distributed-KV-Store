@@ -1,5 +1,6 @@
 #include "kvstore/grpc_transport.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace kvstore {
@@ -67,6 +68,36 @@ std::optional<AppendEntriesReply> GrpcTransport::AppendEntries(int peer,
     return std::nullopt;
   }
   return AppendEntriesReply{reply.term(), reply.success(), reply.conflict_index()};
+}
+
+std::optional<InstallSnapshotReply> GrpcTransport::InstallSnapshot(
+    int peer, const InstallSnapshotArgs& args) {
+  try {
+    auto stub = StubFor(peer);
+    if (!stub) {
+      return std::nullopt;
+    }
+    v1::InstallSnapshotArgs request;
+    request.set_term(args.term);
+    request.set_leader_id(args.leader_id);
+    request.set_last_included_index(args.last_included_index);
+    request.set_last_included_term(args.last_included_term);
+    request.set_offset(args.offset);
+    request.set_data(args.data);
+    request.set_done(args.done);
+    request.set_total_size(args.total_size);
+    request.set_data_crc(args.data_crc);
+    v1::InstallSnapshotReply reply;
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() +
+                         std::max(deadline_, std::chrono::milliseconds(2000)));
+    if (!stub->InstallSnapshot(&context, request, &reply).ok()) {
+      return std::nullopt;
+    }
+    return InstallSnapshotReply{reply.term(), reply.success()};
+  } catch (...) {
+    return std::nullopt;
+  }
 }
 
 }  // namespace kvstore

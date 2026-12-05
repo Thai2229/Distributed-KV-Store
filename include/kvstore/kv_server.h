@@ -39,7 +39,9 @@ struct ServerConfig {
 //  - A follower answers NOT_LEADER with the leader's address when known.
 //  - Known limitations of this step: without TLS/peer authentication a peer can force any term
 //    (e.g. UINT64_MAX bricks the cluster until its raft_state is deleted); appends cost one fsync
-//    per entry under the Raft lock; the log has no compaction.
+//    per entry under the Raft lock.
+//  - Log compaction is configurable (RaftConfig::snapshot_threshold, 0 = off). A Put covered by an
+//    installed snapshot is never answered OK: it times out (TIMEOUT) or fails with UNAVAILABLE.
 //  - Put/Get/Delete beyond kMaxConcurrentClientRequests in flight fail fast with UNAVAILABLE.
 //  - Invalid input (key empty or > kMaxKeyBytes, value > kMaxValueBytes) is INVALID_ARGUMENT
 //    before touching Raft.

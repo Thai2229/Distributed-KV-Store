@@ -221,8 +221,9 @@ class RaftNode {
   std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
   uint64_t snapshot_index_ = 0;  // 0 = no snapshot
   uint64_t snapshot_term_ = 0;
-  int incoming_leader_ = -1;   // one partial snapshot from one leader in one term
-  uint32_t incoming_crc_ = 0;  // Crc32 and total_size are fixed by the offset-0 chunk
+  uint64_t snapshot_attempt_ = 0;  // last_applied_ of the last failed TakeSnapshot; 0 = none
+  int incoming_leader_ = -1;       // one partial snapshot from one leader in one term
+  uint32_t incoming_crc_ = 0;      // Crc32 and total_size are fixed by the offset-0 chunk
   bool incoming_active_ = false;
   uint64_t incoming_term_ = 0;
   uint64_t incoming_index_ = 0;

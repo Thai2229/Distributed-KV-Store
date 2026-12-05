@@ -12,7 +12,8 @@ namespace {
 int Fail(const std::string& message) {
   std::cerr
       << "kvserver: " << message
-      << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]\n";
+      << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]"
+         " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]\n";
   return 2;
 }
 
@@ -55,6 +56,7 @@ bool ParsePeers(const std::string& text, int self, std::map<int, std::string>& p
 int main(int argc, char** argv) {
   kvstore::ServerConfig config{0, "", {}, ""};
   std::string peers;
+  int snapshot_threshold = 10000;
   std::set<std::string> seen;
   for (int i = 1; i < argc; i += 2) {
     std::string flag = argv[i];
@@ -63,6 +65,9 @@ int main(int argc, char** argv) {
     }
     std::string value = argv[i + 1];
     if (flag == "--id" && ParseInt(value, 1, 1 << 30, config.id)) {
+      continue;
+    }
+    if (flag == "--snapshot-threshold" && ParseInt(value, 0, 100000000, snapshot_threshold)) {
       continue;
     }
     if (flag == "--listen" && ValidAddress(value, 0)) {
@@ -79,6 +84,8 @@ int main(int argc, char** argv) {
       !ParsePeers(peers, config.id, config.peers)) {
     return Fail("--id, --listen, --data-dir are required and --peers must be valid");
   }
+
+  config.raft.snapshot_threshold = static_cast<uint64_t>(snapshot_threshold);
 
   // Block before Start() so every gRPC thread inherits the mask and sigwait gets the signal.
   sigset_t signals;

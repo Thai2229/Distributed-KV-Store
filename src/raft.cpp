@@ -468,21 +468,31 @@ void RaftNode::ApplyLoop() {
     last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
     read_cv_.notify_all();
     if (config_.snapshot_threshold > 0 && hooks_.take &&
-        last_applied_ - snapshot_index_ >= config_.snapshot_threshold) {
+        last_applied_ - snapshot_index_ >= config_.snapshot_threshold &&
+        last_applied_ - snapshot_attempt_ >= config_.snapshot_threshold) {
       TakeSnapshot(lock);
     }
   }
 }
 
-// A throw from take(), the snapshot write or the log rewrite is fail-stop, like apply_.
+// A std::exception from take() or the snapshot write (e.g. over the size limit) skips this attempt:
+// no file or log change, and the next attempt waits for another snapshot_threshold entries. A throw
+// from the log rewrite is fail-stop, like apply_.
 void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   uint64_t index = last_applied_;
   uint64_t term = TermAt(index).value_or(0);
   lock.unlock();
   // The applier is the only applier, so the state machine is exactly at index.
-  std::string data = hooks_.take();
-  WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
+  try {
+    std::string data = hooks_.take();
+    WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
+  } catch (const std::exception&) {
+    lock.lock();
+    snapshot_attempt_ = index;
+    return;
+  }
   lock.lock();
+  snapshot_attempt_ = 0;
   if (stop_) {
     return;  // snapshot without a rewritten log is a state recovery handles
   }
