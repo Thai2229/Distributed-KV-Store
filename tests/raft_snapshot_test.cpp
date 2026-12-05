@@ -528,6 +528,22 @@ TEST_F(RaftSnapshotTest, NoStateFileMeansTermBelowSnapshotTermThrows) {
   EXPECT_THROW(Open(state, machine, 0, machine.Hooks()), std::runtime_error);
 }
 
+TEST_F(RaftSnapshotTest, SnapshotIndexAbsurdlyLargeThrows) {
+  fs::path state = dir_ / "n";
+  CraftState(state, 3);
+  kvstore::WriteSnapshotFile(SnapPath(state), (uint64_t{1} << 62) + 1, 2, "3");
+  Machine machine;
+  EXPECT_THROW(Open(state, machine, 0, machine.Hooks()), std::runtime_error);
+}
+
+TEST_F(RaftSnapshotTest, SnapshotWithIndexButZeroTermThrows) {
+  fs::path state = dir_ / "n";
+  CraftState(state, 3);
+  kvstore::WriteSnapshotFile(SnapPath(state), 3, 0, "3");
+  Machine machine;
+  EXPECT_THROW(Open(state, machine, 0, machine.Hooks()), std::runtime_error);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Votes
 
@@ -737,6 +753,205 @@ TEST_F(RaftSnapshotTest, LeaderSkipsPeerNeedingEntriesBelowSnapshotAndStillCommi
   for (auto& node : nodes) {
     node->Stop();
   }
+}
+
+// Forwards to the fake network, records every AppendEntries and can answer the first `count`
+// AppendEntries to one peer with a forged failure reply instead of delivering them.
+class ScriptTransport : public kvstore::Transport {
+ public:
+  struct Sent {
+    int peer;
+    AppendEntriesArgs args;
+  };
+  explicit ScriptTransport(kvstore::Transport& inner) : inner_(inner) {}
+  std::optional<kvstore::RequestVoteReply> RequestVote(int peer,
+                                                       const RequestVoteArgs& args) override {
+    return inner_.RequestVote(peer, args);
+  }
+  std::optional<AppendEntriesReply> AppendEntries(int peer,
+                                                  const AppendEntriesArgs& args) override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      sent_.push_back({peer, args});
+      if (peer == forge_peer_ && forge_left_ > 0) {
+        --forge_left_;
+        return AppendEntriesReply{0, false, forge_conflict_};
+      }
+    }
+    return inner_.AppendEntries(peer, args);
+  }
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (peer, conflict, count) are distinct
+  void Forge(int peer, uint64_t conflict_index, int count) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    forge_peer_ = peer;
+    forge_conflict_ = conflict_index;
+    forge_left_ = count;
+  }
+  std::vector<Sent> SentSince(std::size_t from) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {sent_.begin() + static_cast<std::ptrdiff_t>(from), sent_.end()};
+  }
+  std::size_t Count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sent_.size();
+  }
+
+ private:
+  kvstore::Transport& inner_;
+  std::mutex mutex_;
+  std::vector<Sent> sent_;
+  int forge_peer_ = -1;
+  uint64_t forge_conflict_ = 0;
+  int forge_left_ = 0;
+};
+
+// Three nodes; only node 0 runs timers (leader). Nodes in `crafted` hold snapshot 5 (term 2) plus
+// entries 6 and 7 (term 2); the others have an empty log and no snapshot.
+class LagCluster {
+ public:
+  LagCluster(const fs::path& dir, const std::vector<int>& crafted)
+      : leader_net_(net_.TransportFor(0)), machines_(3) {
+    RaftConfig config{300ms, 600ms, 20ms};
+    for (int id = 0; id < 3; ++id) {
+      fs::path state = dir / ("node" + std::to_string(id));
+      for (int c : crafted) {
+        if (c == id) {
+          CraftState(state, 2);
+          kvstore::WriteSnapshotFile(SnapPath(state), 5, 2, "5");
+          CraftLog(state, 5, {{2, "c6"}, {2, "c7"}});
+        }
+      }
+      std::vector<int> peers;
+      for (int p = 0; p < 3; ++p) {
+        if (p != id) {
+          peers.push_back(p);
+        }
+      }
+      kvstore::Transport* transport = &net_.TransportFor(id);
+      if (id == 0) {
+        transport = &leader_net_;
+      }
+      Machine& machine = machines_[static_cast<std::size_t>(id)];
+      nodes_.push_back(std::make_unique<RaftNode>(id, peers, *transport, state, config,
+                                                  machine.Apply(), machine.Hooks()));
+      net_.Register(id, nodes_.back().get());
+    }
+  }
+  ~LagCluster() {
+    for (auto& node : nodes_) {
+      node->Stop();
+    }
+  }
+  LagCluster(const LagCluster&) = delete;
+  LagCluster& operator=(const LagCluster&) = delete;
+
+  bool StartLeader() {
+    nodes_[0]->Start();
+    return WaitFor([&] { return nodes_[0]->GetRole() == Role::kLeader; });
+  }
+  RaftNode& N(std::size_t i) { return *nodes_.at(i); }
+  FakeNetwork& Net() { return net_; }
+  ScriptTransport& Leader() { return leader_net_; }
+
+ private:
+  FakeNetwork net_;
+  ScriptTransport leader_net_;
+  std::deque<Machine> machines_;
+  std::vector<std::unique_ptr<RaftNode>> nodes_;
+};
+
+// Checks the messages the leader sent to `peer` in the window since `from`: a lagging peer gets
+// heartbeats at the heartbeat cadence that only carry the snapshot position, never entries.
+void ExpectSnapshotHeartbeats(const std::vector<ScriptTransport::Sent>& window, int peer) {
+  std::size_t count = 0;
+  for (const auto& sent : window) {
+    if (sent.peer != peer) {
+      continue;
+    }
+    ++count;
+    EXPECT_GE(sent.args.prev_log_index, 5U);
+    EXPECT_TRUE(sent.args.entries.empty());
+    if (sent.args.prev_log_index == 5) {
+      EXPECT_EQ(sent.args.prev_log_term, 2U);
+    }
+  }
+  EXPECT_GE(count, 5U) << "peer " << peer << " starved";
+  EXPECT_LE(count, 30U) << "peer " << peer << " busy loop";
+}
+
+TEST_F(RaftSnapshotTest, LaggingPeerGetsSnapshotIndexHeartbeatEveryRoundAndIsNeverAdvanced) {
+  LagCluster cluster(dir_, {0});
+  ASSERT_TRUE(cluster.StartLeader());
+  std::this_thread::sleep_for(100ms);  // the first replies move next_index below the snapshot
+  std::size_t from = cluster.Leader().Count();
+  std::this_thread::sleep_for(300ms);
+  auto window = cluster.Leader().SentSince(from);
+  for (int peer : {1, 2}) {
+    ExpectSnapshotHeartbeats(window, peer);
+    for (const auto& sent : window) {
+      if (sent.peer == peer) {
+        EXPECT_EQ(sent.args.prev_log_index,
+                  5U);  // next_index stayed at snapshot_index + 1 or below
+      }
+    }
+    EXPECT_EQ(cluster.N(static_cast<std::size_t>(peer)).LastLogIndex(), 0U);
+  }
+  for (const auto& sent : cluster.Leader().SentSince(0)) {
+    EXPECT_TRUE(sent.args.entries.empty());
+  }
+}
+
+TEST_F(RaftSnapshotTest, ForgedLowConflictIndexNeverCutsOffOrBusyLoopsAPeer) {
+  for (uint64_t conflict : {uint64_t{0}, uint64_t{1}, uint64_t{5}, UINT64_MAX}) {
+    SCOPED_TRACE("conflict_index " + std::to_string(conflict));
+    fs::path dir = dir_ / ("forged" + std::to_string(next_++));
+    fs::create_directories(dir);
+    LagCluster cluster(dir, {0});
+    cluster.Leader().Forge(2, conflict, 1000000);
+    ASSERT_TRUE(cluster.StartLeader());
+    std::this_thread::sleep_for(100ms);
+    std::size_t from = cluster.Leader().Count();
+    std::this_thread::sleep_for(300ms);
+    ExpectSnapshotHeartbeats(cluster.Leader().SentSince(from), 2);
+    for (const auto& sent : cluster.Leader().SentSince(0)) {
+      EXPECT_GE(sent.args.prev_log_index, 5U);
+    }
+  }
+}
+
+TEST_F(RaftSnapshotTest, PeerCutOffByForgedReplyIsServedAgainAndCountsForCommit) {
+  LagCluster cluster(dir_, {0, 1});  // node 2 is empty and never helps
+  cluster.Leader().Forge(1, 1, 3);   // the first three rounds to node 1 are answered "start at 1"
+  ASSERT_TRUE(cluster.StartLeader());
+  EXPECT_EQ(cluster.N(0).Propose("x").value_or(0), 8U);
+  EXPECT_TRUE(WaitFor([&] { return cluster.N(0).CommitIndex() == 8; }, 3s));
+  EXPECT_EQ(cluster.N(1).LastLogIndex(), 8U);
+  EXPECT_EQ(cluster.N(0).Propose("y").value_or(0), 9U);
+  EXPECT_TRUE(WaitFor(
+      [&] { return cluster.N(0).CommitIndex() == 9 && cluster.N(1).LastLogIndex() == 9; }, 3s));
+  EXPECT_EQ(cluster.N(2).LastLogIndex(), 0U);
+  for (const auto& sent : cluster.Leader().SentSince(0)) {
+    EXPECT_GE(sent.args.prev_log_index, 5U);
+    if (sent.peer == 2) {
+      EXPECT_TRUE(sent.args.entries.empty());
+    }
+  }
+}
+
+TEST_F(RaftSnapshotTest, LaggingPeerReplyStillConfirmsLeadershipForReadIndex) {
+  LagCluster cluster(dir_, {0, 1});
+  ASSERT_TRUE(cluster.StartLeader());
+  EXPECT_EQ(cluster.N(0).Propose("x").value_or(0), 8U);
+  EXPECT_TRUE(WaitFor([&] { return cluster.N(0).CommitIndex() == 8; }, 3s));
+  EXPECT_GE(cluster.N(0).ReadIndex(2s).value_or(0), 8U);
+  // Node 1 goes away: the empty node 2 still answers every heartbeat (a failure reply carrying the
+  // leader's term), which confirms leadership, but it can never match entries, so nothing commits.
+  cluster.Net().Isolate(1);
+  EXPECT_GE(cluster.N(0).ReadIndex(2s).value_or(0), 8U);
+  EXPECT_EQ(cluster.N(0).Propose("y").value_or(0), 9U);
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(cluster.N(0).CommitIndex(), 8U);
+  EXPECT_EQ(cluster.N(2).LastLogIndex(), 0U);
 }
 
 // ---------------------------------------------------------------------------------------------
