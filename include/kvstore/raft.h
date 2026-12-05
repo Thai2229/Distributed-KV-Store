@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -75,6 +76,12 @@ struct RaftConfig {
   std::chrono::milliseconds election_timeout_min{150};
   std::chrono::milliseconds election_timeout_max{300};
   std::chrono::milliseconds heartbeat_interval{50};
+  uint64_t snapshot_threshold = 0;  // compact after this many applied entries; 0 disables
+};
+
+struct SnapshotHooks {
+  std::function<std::string()> take;
+  std::function<void(std::string_view)> restore;
 };
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
@@ -85,7 +92,8 @@ enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 class RaftNode {
  public:
   RaftNode(int id, std::vector<int> peers, Transport& transport,
-           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {});
+           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {},
+           SnapshotHooks hooks = {});
   ~RaftNode();  // calls Stop()
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
@@ -104,9 +112,10 @@ class RaftNode {
   // Leader only: appends to the log (persisted before returning) and returns the entry's index.
   // A non-leader returns nullopt.
   std::optional<uint64_t> Propose(std::string command);
-  // The log is 1-indexed. EntryAt returns nullopt outside [1, LastLogIndex()].
+  // The log is 1-indexed. EntryAt returns nullopt outside (SnapshotIndex(), LastLogIndex()].
   uint64_t LastLogIndex() const;
   uint64_t CommitIndex() const;
+  uint64_t SnapshotIndex() const;
   std::optional<LogEntry> EntryAt(uint64_t index) const;
 
   // Linearizable read barrier (Raft ReadIndex). Only a leader returns a value. It
@@ -128,10 +137,16 @@ class RaftNode {
   void Elect(std::unique_lock<std::mutex>& lock);
   void Heartbeat(std::unique_lock<std::mutex>& lock);
   void ApplyLoop();
-  // Persist, then change the in-memory log. Caller holds mutex_.
+  // Persist, then change the in-memory log. Caller holds mutex_. keep is an absolute index.
   void AppendEntry(LogEntry entry);
   void TruncateLog(uint64_t keep);
   uint64_t LastLogTerm() const;
+  uint64_t LastIndex() const;  // unlocked LastLogIndex(); caller holds mutex_
+  std::optional<uint64_t> TermAt(uint64_t index) const;
+  std::vector<std::string> LogRecords() const;  // log WAL contents for the current log_
+  // Applier thread only: snapshots at last_applied_, then drops the covered log prefix. Unlocks
+  // mutex_ around the hooks and file write.
+  void TakeSnapshot(std::unique_lock<std::mutex>& lock);
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
@@ -143,6 +158,8 @@ class RaftNode {
   Wal wal_;
   Wal log_wal_;  // tagged entry/truncate records, next to state_path
   ApplyFn apply_;
+  SnapshotHooks hooks_;
+  std::filesystem::path snap_path_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable apply_cv_;
@@ -156,7 +173,9 @@ class RaftNode {
   uint64_t current_term_ = 0;
   int voted_for_ = -1;
   int leader_id_ = -1;
-  std::vector<LogEntry> log_;  // log_[i] is index i + 1
+  std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
+  uint64_t snapshot_index_ = 0;  // 0 = no snapshot
+  uint64_t snapshot_term_ = 0;
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
   uint64_t round_ = 0;                 // heartbeat rounds started
