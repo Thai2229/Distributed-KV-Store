@@ -245,6 +245,11 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   return {current_term_, true, LastIndex()};
 }
 
+InstallSnapshotReply RaftNode::HandleInstallSnapshot(const InstallSnapshotArgs& /*args*/) {
+  std::lock_guard lock(mutex_);
+  return {current_term_, false};
+}
+
 std::optional<uint64_t> RaftNode::Propose(std::string command) {
   std::lock_guard lock(mutex_);
   if (role_ != Role::kLeader) {

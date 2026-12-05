@@ -57,6 +57,21 @@ struct AppendEntriesReply {
   uint64_t conflict_index = 0;
 };
 
+struct InstallSnapshotArgs {
+  uint64_t term;
+  int leader_id;
+  uint64_t last_included_index;
+  uint64_t last_included_term;
+  uint64_t offset;
+  std::string data;
+  bool done;
+};
+
+struct InstallSnapshotReply {
+  uint64_t term;
+  bool success;
+};
+
 // Called in order, exactly once per committed index, from an applier thread and never while the
 // node mutex is held. After a restart, applying starts again from index 1.
 // Runs on the applier thread: must not throw or call Stop() on the same node.
@@ -70,6 +85,10 @@ class Transport {
   virtual std::optional<RequestVoteReply> RequestVote(int peer, const RequestVoteArgs& args) = 0;
   virtual std::optional<AppendEntriesReply> AppendEntries(int peer,
                                                           const AppendEntriesArgs& args) = 0;
+  virtual std::optional<InstallSnapshotReply> InstallSnapshot(int /*peer*/,
+                                                              const InstallSnapshotArgs& /*args*/) {
+    return std::nullopt;
+  }
 };
 
 struct RaftConfig {
@@ -77,6 +96,7 @@ struct RaftConfig {
   std::chrono::milliseconds election_timeout_max{300};
   std::chrono::milliseconds heartbeat_interval{50};
   uint64_t snapshot_threshold = 0;  // compact after this many applied entries; 0 disables
+  std::size_t snapshot_chunk_bytes = kMaxBatchBytes;  // InstallSnapshot chunk size
 };
 
 struct SnapshotHooks {
@@ -104,6 +124,7 @@ class RaftNode {
 
   RequestVoteReply HandleRequestVote(const RequestVoteArgs& args);
   AppendEntriesReply HandleAppendEntries(const AppendEntriesArgs& args);
+  InstallSnapshotReply HandleInstallSnapshot(const InstallSnapshotArgs& args);
 
   Role GetRole() const;
   uint64_t Term() const;
