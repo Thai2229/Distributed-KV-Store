@@ -718,12 +718,13 @@ TEST_F(RaftSnapshotTest, LeaderSkipsPeerNeedingEntriesBelowSnapshotAndStillCommi
   EXPECT_EQ(nodes[0]->Propose("x").value_or(0), 8U);
   EXPECT_TRUE(
       WaitFor([&] { return nodes[0]->CommitIndex() == 8 && nodes[2]->LastLogIndex() == 8; }));
-  EXPECT_TRUE(WaitFor([&] { return machines[0].AppliedCount() == 1; }));
+  EXPECT_TRUE(WaitFor([&] { return machines[0].AppliedCount() == 3; }));
   std::this_thread::sleep_for(300ms);  // several more rounds
   EXPECT_EQ(nodes[0]->GetRole(), Role::kLeader);
   EXPECT_EQ(nodes[1]->LastLogIndex(), 0U);  // not advanced: needs InstallSnapshot
   EXPECT_EQ(nodes[1]->CommitIndex(), 0U);
-  EXPECT_EQ(machines[0].Log(), (Applied{{8, "x"}}));
+  // 6 and 7 were uncommitted at restore and commit together with 8, each applied once.
+  EXPECT_EQ(machines[0].Log(), (Applied{{6, "c6"}, {7, "c7"}, {8, "x"}}));
   for (const auto& [peer, args] : leader_net.Sent()) {
     EXPECT_GE(args.prev_log_index, 5U) << "peer " << peer;
     if (args.prev_log_index >= 5 && args.prev_log_index <= 7) {

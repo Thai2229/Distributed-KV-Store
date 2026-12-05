@@ -4,21 +4,32 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "kvstore/snapshot_file.h"
 
 namespace kvstore {
 
 namespace {
 constexpr std::size_t kRecordBytes = sizeof(uint64_t) + sizeof(int32_t);
 constexpr char kEntryTag = 'A';     // [tag][u64 term][command]
-constexpr char kTruncateTag = 'T';  // [tag][u64 entries to keep]
+constexpr char kTruncateTag = 'T';  // [tag][u64 absolute index to keep]
+constexpr char kBaseTag = 'B';      // [tag][u64 base]: first record only; log starts at base + 1
+
+std::string EntryRecord(const LogEntry& entry) {
+  std::string record(1 + sizeof(entry.term), kEntryTag);
+  std::memcpy(record.data() + 1, &entry.term, sizeof(entry.term));
+  record += entry.command;
+  return record;
+}
 constexpr std::size_t kMaxBatch = 64;
 }  // namespace
 
 RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
                    const std::filesystem::path& state_path, RaftConfig config, ApplyFn apply,
-                   SnapshotHooks /*hooks*/)
+                   SnapshotHooks hooks)
     : id_(id),
       peers_(std::move(peers)),
       transport_(transport),
@@ -26,6 +37,8 @@ RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
       wal_(state_path),
       log_wal_(state_path.string() + ".log"),
       apply_(std::move(apply)),
+      hooks_(std::move(hooks)),
+      snap_path_(state_path.string() + ".snap"),
       rng_(static_cast<std::mt19937::result_type>(id)) {
   for (const std::string& record : wal_.Replay()) {
     if (record.size() == kRecordBytes) {
@@ -35,16 +48,51 @@ RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
       voted_for_ = voted_for;
     }
   }
+  uint64_t wal_base = 0;
+  bool first = true;
   for (const std::string& record : log_wal_.Replay()) {
     uint64_t value = 0;
     if (record.size() >= 1 + sizeof(value)) {
       std::memcpy(&value, record.data() + 1, sizeof(value));
-      if (record[0] == kEntryTag) {
+      if (record[0] == kBaseTag && first) {
+        wal_base = value;
+      } else if (record[0] == kEntryTag) {
         log_.push_back({value, record.substr(1 + sizeof(value))});
-      } else if (record[0] == kTruncateTag && value <= log_.size()) {
-        log_.resize(value);
+      } else if (record[0] == kTruncateTag && value >= wal_base &&
+                 value - wal_base <= log_.size()) {
+        log_.resize(value - wal_base);
       }
     }
+    first = false;
+  }
+  std::optional<SnapshotFile> snap = ReadSnapshotFile(snap_path_);  // throws if corrupt
+  uint64_t covered_index = 0;
+  if (snap.has_value()) {
+    covered_index = snap->last_index;
+  }
+  if (covered_index < wal_base) {
+    throw std::runtime_error("raft: log starts after the snapshot (snapshot lost)");
+  }
+  if (snap.has_value() && covered_index > 0) {
+    if (!hooks_.restore || current_term_ < snap->last_term) {
+      throw std::runtime_error("raft: snapshot needs a restore hook and a term >= its term");
+    }
+    uint64_t covered = covered_index - wal_base;
+    // Entries at or below the snapshot go; a log that does not contain the snapshot's last entry
+    // (shorter, or another term) is stale and goes entirely.
+    if (covered <= log_.size() && (covered == 0 || log_[covered - 1].term == snap->last_term)) {
+      log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(covered));
+    } else {
+      log_.clear();
+    }
+    snapshot_index_ = covered_index;
+    snapshot_term_ = snap->last_term;
+    if (covered_index > wal_base) {  // finish the compaction a crash interrupted
+      log_wal_.Rewrite(LogRecords());
+    }
+    hooks_.restore(snap->data);
+    last_applied_ = covered_index;
+    commit_index_ = covered_index;
   }
   ResetDeadline();
 }
@@ -85,7 +133,7 @@ void RaftNode::Stop() {
 RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
   std::lock_guard lock(mutex_);
   uint64_t last_log_term = LastLogTerm();
-  uint64_t last_log_index = log_.size();
+  uint64_t last_log_index = LastIndex();
   bool up_to_date = args.last_log_term > last_log_term ||
                     (args.last_log_term == last_log_term && args.last_log_index >= last_log_index);
   if (args.pre_vote) {  // answers only; changes no state (thesis 9.6)
@@ -137,42 +185,60 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   last_leader_contact_ = std::chrono::steady_clock::now();
   ResetDeadline();
   read_cv_.notify_all();
-  if (args.prev_log_index > log_.size()) {
-    return {current_term_, false, log_.size() + 1};
+  // Indexes up to snapshot_index_ are committed here: skip incoming entries that fall inside them.
+  uint64_t prev = args.prev_log_index;
+  uint64_t prev_term = args.prev_log_term;
+  std::size_t skip = 0;
+  if (prev < snapshot_index_) {
+    uint64_t covered = snapshot_index_ - prev;
+    if (covered > args.entries.size()) {  // nothing reaches past the snapshot
+      return {current_term_, true, LastIndex()};
+    }
+    skip = static_cast<std::size_t>(covered);
+    if (args.entries[skip - 1].term != snapshot_term_) {
+      return {current_term_, false};
+    }
+    prev = snapshot_index_;
+    prev_term = snapshot_term_;
   }
-  if (args.prev_log_index > 0 && log_[args.prev_log_index - 1].term != args.prev_log_term) {
-    uint64_t hint = args.prev_log_index;
-    uint64_t conflict_term = log_[hint - 1].term;
-    while (hint > 1 && log_[hint - 2].term == conflict_term) {
+  if (prev > LastIndex()) {
+    return {current_term_, false, LastIndex() + 1};
+  }
+  if (prev > 0 && TermAt(prev) != prev_term) {
+    uint64_t hint = prev;
+    uint64_t conflict_term = TermAt(hint).value_or(0);
+    while (hint > snapshot_index_ + 1 && TermAt(hint - 1) == conflict_term) {
       --hint;
+    }
+    if (prev == snapshot_index_) {
+      hint = snapshot_index_ + 1;
     }
     return {current_term_, false, hint};
   }
-  // prev_log_index <= log_.size() here, so the index arithmetic cannot wrap.
-  for (std::size_t i = 0; i < args.entries.size(); ++i) {
-    uint64_t index = args.prev_log_index + 1 + i;
+  // prev <= LastIndex() here, so the index arithmetic cannot wrap.
+  for (std::size_t i = skip; i < args.entries.size(); ++i) {
+    uint64_t index = prev + 1 + (i - skip);
     // A conflict at or below commit_index_ is rejected; identical duplicates are fine.
-    if (index <= commit_index_ &&
-        (index > log_.size() || log_[index - 1].term != args.entries[i].term)) {
+    if (index <= commit_index_ && TermAt(index) != args.entries[i].term) {
       return {current_term_, false};
     }
   }
-  for (std::size_t i = 0; i < args.entries.size(); ++i) {
-    uint64_t index = args.prev_log_index + 1 + i;
-    if (index <= log_.size() && log_[index - 1].term == args.entries[i].term) {
+  for (std::size_t i = skip; i < args.entries.size(); ++i) {
+    uint64_t index = prev + 1 + (i - skip);
+    if (TermAt(index) == args.entries[i].term) {
       continue;
     }
-    if (index <= log_.size()) {
+    if (index <= LastIndex()) {
       TruncateLog(index - 1);
     }
     AppendEntry(args.entries[i]);
   }
-  uint64_t last_new = args.prev_log_index + args.entries.size();
+  uint64_t last_new = prev + (args.entries.size() - skip);
   if (std::min(args.leader_commit, last_new) > commit_index_) {
     commit_index_ = std::min(args.leader_commit, last_new);
     apply_cv_.notify_one();
   }
-  return {current_term_, true, log_.size()};
+  return {current_term_, true, LastIndex()};
 }
 
 std::optional<uint64_t> RaftNode::Propose(std::string command) {
@@ -184,14 +250,14 @@ std::optional<uint64_t> RaftNode::Propose(std::string command) {
   next_beat_ = std::chrono::steady_clock::now();
   kick_ = true;
   cv_.notify_one();
-  return log_.size();
+  return LastIndex();
 }
 
 std::optional<uint64_t> RaftNode::ReadIndex(std::chrono::milliseconds timeout) {
   auto deadline = std::chrono::steady_clock::now() + timeout;
   std::unique_lock lock(mutex_);
-  if (stop_ || role_ != Role::kLeader || commit_index_ < 1 || commit_index_ > log_.size() ||
-      log_[commit_index_ - 1].term != current_term_) {
+  if (stop_ || role_ != Role::kLeader || commit_index_ < 1 ||
+      TermAt(commit_index_) != current_term_) {
     return std::nullopt;
   }
   uint64_t term = current_term_;
@@ -215,10 +281,13 @@ std::optional<uint64_t> RaftNode::ReadIndex(std::chrono::milliseconds timeout) {
 
 uint64_t RaftNode::LastLogIndex() const {
   std::lock_guard lock(mutex_);
-  return log_.size();
+  return LastIndex();
 }
 
-uint64_t RaftNode::SnapshotIndex() const { return 0; }
+uint64_t RaftNode::SnapshotIndex() const {
+  std::lock_guard lock(mutex_);
+  return snapshot_index_;
+}
 
 uint64_t RaftNode::CommitIndex() const {
   std::lock_guard lock(mutex_);
@@ -227,24 +296,43 @@ uint64_t RaftNode::CommitIndex() const {
 
 std::optional<LogEntry> RaftNode::EntryAt(uint64_t index) const {
   std::lock_guard lock(mutex_);
-  if (index < 1 || index > log_.size()) {
+  if (index <= snapshot_index_ || index > LastIndex()) {
     return std::nullopt;
   }
-  return log_[index - 1];
+  return log_[index - snapshot_index_ - 1];
 }
 
 uint64_t RaftNode::LastLogTerm() const {
   if (log_.empty()) {
-    return 0;
+    return snapshot_term_;
   }
   return log_.back().term;
 }
 
+uint64_t RaftNode::LastIndex() const { return snapshot_index_ + log_.size(); }
+
+std::optional<uint64_t> RaftNode::TermAt(uint64_t index) const {
+  if (index == snapshot_index_) {
+    return snapshot_term_;
+  }
+  if (index < snapshot_index_ || index > LastIndex()) {
+    return std::nullopt;
+  }
+  return log_[index - snapshot_index_ - 1].term;
+}
+
+std::vector<std::string> RaftNode::LogRecords() const {
+  std::string base(1 + sizeof(snapshot_index_), kBaseTag);
+  std::memcpy(base.data() + 1, &snapshot_index_, sizeof(snapshot_index_));
+  std::vector<std::string> records{base};
+  for (const LogEntry& entry : log_) {
+    records.push_back(EntryRecord(entry));
+  }
+  return records;
+}
+
 void RaftNode::AppendEntry(LogEntry entry) {
-  std::string record(1 + sizeof(entry.term), kEntryTag);
-  std::memcpy(record.data() + 1, &entry.term, sizeof(entry.term));
-  record += entry.command;
-  log_wal_.Append(record);
+  log_wal_.Append(EntryRecord(entry));
   log_.push_back(std::move(entry));
 }
 
@@ -252,20 +340,20 @@ void RaftNode::TruncateLog(uint64_t keep) {
   std::string record(1 + sizeof(keep), kTruncateTag);
   std::memcpy(record.data() + 1, &keep, sizeof(keep));
   log_wal_.Append(record);
-  log_.resize(keep);
+  log_.resize(keep - snapshot_index_);
 }
 
 void RaftNode::ApplyLoop() {
   std::unique_lock lock(mutex_);
   while (true) {
     apply_cv_.wait(lock, [this] {
-      return stop_ || (last_applied_ < commit_index_ && commit_index_ <= log_.size());
+      return stop_ || (last_applied_ < commit_index_ && commit_index_ <= LastIndex());
     });
     if (stop_) {
       return;
     }
     uint64_t index = last_applied_ + 1;
-    std::string command = log_[index - 1].command;
+    std::string command = log_[index - snapshot_index_ - 1].command;
     lock.unlock();
     if (apply_) {
       // An exception here terminates the process by design (fail-stop, same as Run()).
@@ -274,7 +362,31 @@ void RaftNode::ApplyLoop() {
     lock.lock();
     last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
     read_cv_.notify_all();
+    if (config_.snapshot_threshold > 0 && hooks_.take &&
+        last_applied_ - snapshot_index_ >= config_.snapshot_threshold) {
+      TakeSnapshot(lock);
+    }
   }
+}
+
+// A throw from take(), the snapshot write or the log rewrite is fail-stop, like apply_.
+void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
+  uint64_t index = last_applied_;
+  uint64_t term = TermAt(index).value_or(0);
+  lock.unlock();
+  // The applier is the only applier, so the state machine is exactly at index.
+  std::string data = hooks_.take();
+  WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
+  lock.lock();
+  if (stop_) {
+    return;  // snapshot without a rewritten log is a state recovery handles
+  }
+  // Entries <= commit_index_ are never truncated, so index is still in log_. A rewrite failure is
+  // fail-stop, so memory may change first.
+  log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(index - snapshot_index_));
+  snapshot_index_ = index;
+  snapshot_term_ = term;
+  log_wal_.Rewrite(LogRecords());
 }
 
 Role RaftNode::GetRole() const {
@@ -344,7 +456,7 @@ void RaftNode::Run() {
 bool RaftNode::PreVote(std::unique_lock<std::mutex>& lock) {
   uint64_t term = current_term_ + 1;
   auto contact = last_leader_contact_;
-  RequestVoteArgs args{term, id_, log_.size(), LastLogTerm(), true};
+  RequestVoteArgs args{term, id_, LastIndex(), LastLogTerm(), true};
 
   lock.unlock();
   std::vector<std::future<std::optional<RequestVoteReply>>> futures;
@@ -395,7 +507,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
   role_ = Role::kCandidate;
   leader_id_ = -1;
   ResetDeadline();
-  RequestVoteArgs args{term, id_, log_.size(), LastLogTerm()};
+  RequestVoteArgs args{term, id_, LastIndex(), LastLogTerm()};
 
   lock.unlock();
   std::vector<std::future<std::optional<RequestVoteReply>>> futures;
@@ -429,7 +541,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
   if (votes * 2 > peers_.size() + 1) {
     role_ = Role::kLeader;
     leader_id_ = id_;
-    next_index_.assign(peers_.size(), log_.size() + 1);
+    next_index_.assign(peers_.size(), LastIndex() + 1);
     match_index_.assign(peers_.size(), 0);
   }
 }
@@ -440,14 +552,18 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   last_round_start_ = std::chrono::steady_clock::now();
   std::vector<AppendEntriesArgs> sent;
   sent.reserve(peers_.size());
+  std::vector<bool> reachable(peers_.size(), true);
   for (std::size_t i = 0; i < peers_.size(); ++i) {
-    uint64_t prev = next_index_[i] - 1;
-    AppendEntriesArgs args{term, id_, prev, 0, {}, commit_index_};
-    if (prev > 0) {
-      args.prev_log_term = log_[prev - 1].term;
+    if (next_index_[i] <= snapshot_index_) {  // step 3 sends an InstallSnapshot here
+      reachable[i] = false;
+      sent.push_back({});
+      continue;
     }
-    auto first = log_.begin() + static_cast<std::ptrdiff_t>(prev);
-    auto last = log_.begin() + static_cast<std::ptrdiff_t>(std::min(log_.size(), prev + kMaxBatch));
+    uint64_t prev = next_index_[i] - 1;
+    AppendEntriesArgs args{term, id_, prev, TermAt(prev).value_or(0), {}, commit_index_};
+    auto offset = static_cast<std::size_t>(prev - snapshot_index_);
+    auto first = log_.begin() + static_cast<std::ptrdiff_t>(offset);
+    auto last = first + static_cast<std::ptrdiff_t>(std::min(log_.size() - offset, kMaxBatch));
     std::size_t bytes = 0;
     for (auto it = first; it != last; ++it) {
       if (it != first && bytes + it->command.size() > kMaxBatchBytes) {
@@ -462,16 +578,22 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
 
   lock.unlock();
   std::vector<std::future<std::optional<AppendEntriesReply>>> futures;
-  futures.reserve(peers_.size());
+  futures.resize(peers_.size());
   for (std::size_t i = 0; i < peers_.size(); ++i) {
-    futures.push_back(std::async(std::launch::async, [this, i, &sent] {
-      return transport_.AppendEntries(peers_[i], sent[i]);
-    }));
+    if (reachable[i]) {
+      futures[i] = std::async(std::launch::async, [this, i, &sent] {
+        return transport_.AppendEntries(peers_[i], sent[i]);
+      });
+    }
   }
   std::vector<std::optional<AppendEntriesReply>> replies;
   replies.reserve(peers_.size());
   for (auto& future : futures) {
-    replies.push_back(future.get());
+    if (future.valid()) {
+      replies.push_back(future.get());
+    } else {
+      replies.emplace_back();
+    }
   }
   lock.lock();
 
@@ -496,7 +618,7 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
       match_index_[i] = std::max(match_index_[i], sent[i].prev_log_index + sent[i].entries.size());
       next_index_[i] = match_index_[i] + 1;
     } else if (reply.has_value()) {
-      next_index_[i] = std::clamp<uint64_t>(reply->conflict_index, 1, log_.size() + 1);
+      next_index_[i] = std::clamp<uint64_t>(reply->conflict_index, 1, LastIndex() + 1);
     }
   }
   if (acks * 2 > peers_.size() + 1) {
@@ -504,7 +626,7 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
     read_cv_.notify_all();
   }
   // Only entries from the current term commit by counting replicas (paper section 5.4.2).
-  for (uint64_t n = log_.size(); n > commit_index_ && log_[n - 1].term == current_term_; --n) {
+  for (uint64_t n = LastIndex(); n > commit_index_ && TermAt(n) == current_term_; --n) {
     std::size_t count = 1;
     for (uint64_t match : match_index_) {
       if (match >= n) {

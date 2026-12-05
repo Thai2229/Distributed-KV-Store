@@ -62,8 +62,70 @@ Wal::~Wal() {
   }
 }
 
-void Wal::Rewrite(const std::vector<std::string>& /*records*/) {
-  throw std::runtime_error("Wal::Rewrite not implemented");
+void Wal::Rewrite(const std::vector<std::string>& records) {
+  std::string buf;
+  for (const std::string& record : records) {
+    if (record.size() > kMaxRecordBytes) {
+      throw std::runtime_error("wal record too large");
+    }
+    std::array<std::uint32_t, 2> header = {static_cast<std::uint32_t>(record.size()),
+                                           Crc32(record)};
+    buf.append(reinterpret_cast<const char*>(header.data()), kHeader);
+    buf.append(record);
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (failed_) {
+    throw std::runtime_error("wal is in a failed state");
+  }
+  std::string tmp = path_.string() + ".tmp";
+  ::unlink(tmp.c_str());  // never write through a stale or hard-linked tmp
+  int fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    Fail("create wal tmp");
+  }
+  const char* what = nullptr;
+  for (std::size_t done = 0; done < buf.size() && what == nullptr;) {
+    ssize_t n = ::write(fd, buf.data() + done, buf.size() - done);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0) {
+      what = "write wal tmp";
+    } else {
+      done += static_cast<std::size_t>(n);
+    }
+  }
+  if (what == nullptr && ::fdatasync(fd) != 0) {
+    what = "fdatasync wal tmp";
+  }
+  if (what == nullptr && ::rename(tmp.c_str(), path_.c_str()) != 0) {
+    what = "rename wal tmp";
+  }
+  if (what != nullptr) {  // old file untouched
+    int err = errno;
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    errno = err;
+    Fail(what);
+  }
+  // Renamed: the old fd now points at an unlinked file, so switch to the new one regardless.
+  ::close(fd_);
+  fd_ = fd;
+  std::filesystem::path dir = path_.parent_path();
+  if (dir.empty()) {
+    dir = ".";
+  }
+  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0 || ::fsync(dfd) != 0) {
+    int err = errno;
+    if (dfd >= 0) {
+      ::close(dfd);
+    }
+    failed_ = true;
+    errno = err;
+    Fail("fsync wal dir");
+  }
+  ::close(dfd);
 }
 
 void Wal::Append(std::string_view record) {
