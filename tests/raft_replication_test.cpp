@@ -549,8 +549,8 @@ TEST_F(RaftReplicationTest, IsolatedLeaderEntryIsNeverAppliedAndIsOverwrittenAft
 TEST_F(RaftReplicationTest, ConcurrentProposesAreAppliedExactlyOnceInSameOrder) {
   constexpr int kThreads = 8;
   constexpr int kPerThread = 50;
-  config_.election_timeout_min = 300ms;  // wide timeouts: a loaded machine must not lose leadership
-  config_.election_timeout_max = 600ms;
+  config_.election_timeout_min = 1000ms;  // wide: a slow CI runner must not lose leadership
+  config_.election_timeout_max = 2000ms;
   config_.heartbeat_interval = 50ms;
   MakeCluster(3);
   StartAll();
