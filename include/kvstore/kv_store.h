@@ -8,6 +8,8 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "kvstore/snapshot_file.h"
+
 namespace kvstore {
 
 constexpr std::uint64_t kMaxSnapshotEntries = 4'000'000;
@@ -19,8 +21,11 @@ class KvStore {
   // Returns true if the key existed.
   bool Delete(const std::string& key);
   std::size_t Size() const;
+  // Sum of key and value sizes.
+  std::uint64_t ApproxBytes() const;
   // Deterministic binary snapshot: [u64 count] then per entry (sorted by key)
-  // [u32 key_len][key][u32 value_len][value], little endian.
+  // [u32 key_len][key][u32 value_len][value], little endian. Throws std::runtime_error, before
+  // copying anything, if the store exceeds kMaxSnapshotEntries or kMaxSnapshotBytes.
   std::string Serialize() const;
   // Replaces all contents. Throws std::runtime_error on malformed data (or std::bad_alloc),
   // store unchanged.
@@ -29,6 +34,7 @@ class KvStore {
  private:
   mutable std::shared_mutex mutex_;
   std::unordered_map<std::string, std::string> map_;
+  std::uint64_t approx_bytes_ = 0;
 };
 
 }  // namespace kvstore

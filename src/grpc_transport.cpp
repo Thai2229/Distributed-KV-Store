@@ -89,8 +89,11 @@ std::optional<InstallSnapshotReply> GrpcTransport::InstallSnapshot(
     request.set_data_crc(args.data_crc);
     v1::InstallSnapshotReply reply;
     grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() +
-                         std::max(deadline_, std::chrono::milliseconds(2000)));
+    auto deadline = std::max(deadline_, std::chrono::milliseconds(2000));
+    if (args.done) {  // the receiver verifies and installs the whole snapshot before replying
+      deadline += std::chrono::milliseconds(args.total_size * 1000 / (std::uint64_t{8} << 20));
+    }
+    context.set_deadline(std::chrono::system_clock::now() + deadline);
     if (!stub->InstallSnapshot(&context, request, &reply).ok()) {
       return std::nullopt;
     }

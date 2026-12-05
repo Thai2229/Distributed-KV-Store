@@ -438,21 +438,11 @@ TEST_F(RaftSnapshotTest, AlwaysThrowingTakeIsCalledAtMostOncePerThresholdEntries
   EXPECT_EQ(node->LastLogIndex(), 23U);
 }
 
-// approx_bytes is assigned through this so the file compiles (and the tests fail) before it exists.
-template <typename Hooks>
-void SetApproxBytes(Hooks& hooks, std::function<uint64_t()> approx_bytes) {
-  if constexpr (requires { hooks.approx_bytes; }) {
-    hooks.approx_bytes = std::move(approx_bytes);
-  } else {
-    ADD_FAILURE() << "SnapshotHooks::approx_bytes does not exist";
-  }
-}
-
 TEST_F(RaftSnapshotTest, ApproxBytesRaisesTheMinimumEntriesBetweenSnapshots) {
   fs::path state = dir_ / "n";
   Machine machine;
   SnapshotHooks hooks = machine.Hooks();
-  SetApproxBytes(hooks, [] { return uint64_t{4096} * 50; });  // max(5, 50) applied entries
+  hooks.approx_bytes = [] { return uint64_t{4096} * 50; };  // max(5, 50) applied entries
   auto node = Open(state, machine, 5, std::move(hooks));
   node->Start();
   ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));

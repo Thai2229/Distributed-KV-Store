@@ -108,6 +108,12 @@ struct SnapshotHooks {
   // std::exception it MUST leave the state machine unchanged: an installing node then replies
   // false and carries on as before (at boot the exception propagates out of the constructor).
   std::function<void(std::string_view)> restore;
+  // Optional. Size of the state machine in bytes; raises the entries between snapshots to at least
+  // approx_bytes() / 4096 so a big state is not serialized again and again.
+  std::function<uint64_t()> approx_bytes;
+  // Optional. Called on the applier thread after an installed snapshot is durable and applied,
+  // with its last included index.
+  std::function<void(uint64_t)> installed;
 };
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
@@ -221,9 +227,11 @@ class RaftNode {
   std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
   uint64_t snapshot_index_ = 0;  // 0 = no snapshot
   uint64_t snapshot_term_ = 0;
-  uint64_t snapshot_attempt_ = 0;  // last_applied_ of the last failed TakeSnapshot; 0 = none
-  int incoming_leader_ = -1;       // one partial snapshot from one leader in one term
-  uint32_t incoming_crc_ = 0;      // Crc32 and total_size are fixed by the offset-0 chunk
+  std::optional<std::chrono::steady_clock::time_point> last_snapshot_warn_;  // stderr rate limit
+  uint64_t snapshot_attempt_ = 0;      // last_applied_ of the last failed TakeSnapshot; 0 = none
+  int incoming_leader_ = -1;           // one partial snapshot from one leader in one term
+  uint32_t incoming_crc_ = 0;          // Crc32 and total_size are fixed by the offset-0 chunk
+  uint32_t incoming_running_crc_ = 0;  // Crc32 of incoming_buf_ so far
   bool incoming_active_ = false;
   uint64_t incoming_term_ = 0;
   uint64_t incoming_index_ = 0;
