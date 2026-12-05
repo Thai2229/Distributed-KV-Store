@@ -10,11 +10,13 @@
 
 namespace {
 
+constexpr const char* kUsage =
+    "usage: kvctl --endpoints host:port,... [--timeout-ms N] "
+    "put KEY VALUE | get KEY | delete KEY | status |\n"
+    "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n";
+
 int Usage(const std::string& message) {
-  std::cerr << "kvctl: " << message
-            << "\nusage: kvctl --endpoints host:port,... [--timeout-ms N] "
-               "put KEY VALUE | get KEY | delete KEY | status |\n"
-               "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n";
+  std::cerr << "kvctl: " << message << "\n" << kUsage;
   return 2;
 }
 
@@ -73,6 +75,10 @@ int RunBenchCommand(kvstore::KvClient& client, const std::vector<std::string>& a
   std::cout << "ops=" << r.ops << " errors=" << r.errors << " seconds=" << r.seconds
             << " ops_per_sec=" << r.ops_per_sec << " p50_us=" << r.p50_us << " p99_us=" << r.p99_us
             << "\n";
+  if (r.errors > 0) {
+    std::cerr << "bench: " << r.errors << " operations failed\n";
+    return 1;
+  }
   return 0;
 }
 
@@ -82,15 +88,25 @@ int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   std::vector<std::string> endpoints;
   int timeout_ms = 1000;
+  bool timeout_set = false;
   std::size_t i = 0;
   for (; i < args.size() && args[i].starts_with("--"); i += 2) {
+    if (args[i] == "--help") {
+      std::cout << kUsage;
+      return 0;
+    }
+    if (args[i] == "--") {
+      ++i;
+      break;
+    }
     if (i + 1 >= args.size()) {
       return Usage("missing value for " + args[i]);
     }
     if (args[i] == "--endpoints" && endpoints.empty() && SplitEndpoints(args[i + 1], endpoints)) {
       continue;
     }
-    if (args[i] == "--timeout-ms" && Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
+    if (args[i] == "--timeout-ms" && !timeout_set && Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
+      timeout_set = true;
       continue;
     }
     return Usage("invalid flag or value: " + args[i] + " " + args[i + 1]);
@@ -116,7 +132,7 @@ int main(int argc, char** argv) {
     for (const auto& endpoint : endpoints) {
       auto s = client.Status(endpoint);
       if (!s.ok) {
-        std::cout << endpoint << " error: " << s.error << "\n";
+        std::cerr << endpoint << " error: " << s.error << "\n";
         ++failures;
         continue;
       }
@@ -152,6 +168,8 @@ int main(int argc, char** argv) {
     std::cout << result.value << "\n";
   } else if (result.existed) {
     std::cout << "deleted\n";
+  } else if (result.retried) {
+    std::cout << "not found (possibly deleted by an earlier attempt)\n";
   } else {
     std::cout << "not found\n";
   }

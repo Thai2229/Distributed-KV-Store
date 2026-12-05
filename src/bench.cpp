@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <future>
 #include <random>
+#include <stdexcept>
 #include <string>
 
 #include "kvstore/thread_pool.h"
@@ -17,7 +18,18 @@ namespace {
 struct ThreadStats {
   std::vector<double> latencies_us;  // per-thread buffer, no shared lock on the hot path
   std::size_t errors = 0;
+  std::size_t attempts = 0;
 };
+
+// Nearest-rank percentile of already sorted samples; empty gives 0.
+double SortedPercentile(const std::vector<double>& sorted, double p) {
+  if (sorted.empty()) {
+    return 0;
+  }
+  auto n = static_cast<double>(sorted.size());
+  double rank = std::clamp(std::ceil(p * n / 100.0), 1.0, n);
+  return sorted.at(static_cast<std::size_t>(rank) - 1);
+}
 
 ThreadStats RunWorker(KvClient& client, const BenchConfig& config, std::size_t id) {
   std::size_t count = config.ops / config.threads;
@@ -41,8 +53,10 @@ ThreadStats RunWorker(KvClient& client, const BenchConfig& config, std::size_t i
       result = client.Put(key, value);
     }
     std::chrono::duration<double, std::micro> took = std::chrono::steady_clock::now() - start;
-    stats.latencies_us.push_back(took.count());
-    if (!result.ok) {
+    ++stats.attempts;
+    if (result.ok) {
+      stats.latencies_us.push_back(took.count());
+    } else {
       ++stats.errors;
     }
   }
@@ -52,6 +66,9 @@ ThreadStats RunWorker(KvClient& client, const BenchConfig& config, std::size_t i
 }  // namespace
 
 BenchResult RunBench(KvClient& client, const BenchConfig& config) {
+  if (config.threads == 0 || config.key_space == 0 || config.ops == 0) {
+    throw std::invalid_argument("bench needs threads, key_space and ops > 0");
+  }
   std::vector<std::future<ThreadStats>> futures;
   auto start = std::chrono::steady_clock::now();
   {
@@ -71,24 +88,20 @@ BenchResult RunBench(KvClient& client, const BenchConfig& config) {
   for (auto& f : futures) {
     ThreadStats stats = f.get();
     result.errors += stats.errors;
+    result.ops += stats.attempts;
     all.insert(all.end(), stats.latencies_us.begin(), stats.latencies_us.end());
   }
-  result.ops = all.size();
+  std::sort(all.begin(), all.end());
   result.seconds = seconds.count();
   result.ops_per_sec = static_cast<double>(result.ops) / result.seconds;
-  result.p50_us = Percentile(all, 50);
-  result.p99_us = Percentile(all, 99);
+  result.p50_us = SortedPercentile(all, 50);
+  result.p99_us = SortedPercentile(all, 99);
   return result;
 }
 
 double Percentile(std::vector<double> samples_us, double p) {
-  if (samples_us.empty()) {
-    return 0;
-  }
   std::sort(samples_us.begin(), samples_us.end());
-  auto n = static_cast<double>(samples_us.size());
-  double rank = std::clamp(std::ceil(p * n / 100.0), 1.0, n);
-  return samples_us.at(static_cast<std::size_t>(rank) - 1);
+  return SortedPercentile(samples_us, p);
 }
 
 }  // namespace kvstore

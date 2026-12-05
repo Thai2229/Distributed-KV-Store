@@ -19,6 +19,7 @@ struct KvClient::Impl {
   std::chrono::milliseconds retry_deadline;
   std::mutex mutex;
   std::vector<std::string> endpoints;  // guarded by mutex
+  std::size_t initial_endpoints = 0;
   std::string leader;                  // guarded by mutex; last endpoint that answered OK
   std::map<std::string, std::shared_ptr<v1::KvService::Stub>> stubs;  // guarded by mutex
 
@@ -49,21 +50,39 @@ struct KvClient::Impl {
     auto backoff = std::chrono::milliseconds(50);
     std::string last_error = "no attempt made";
     std::vector<std::string> tried;
+    bool retried = false;
+    bool maybe_applied = false;  // last attempt may have reached a server
+    std::size_t consecutive_redirects = 0;
+    std::size_t failures_in_pass = 0;
     while (true) {
+      if (maybe_applied) {
+        retried = true;
+        maybe_applied = false;
+      }
       std::string endpoint = list.at(index);
       if (std::find(tried.begin(), tried.end(), endpoint) == tried.end()) {
         tried.push_back(endpoint);
       }
       Resp resp;
       grpc::ClientContext ctx;
-      ctx.set_deadline(std::chrono::system_clock::now() + rpc_timeout);
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      ctx.set_deadline(std::chrono::system_clock::now() +
+                       std::max(std::min(rpc_timeout, remaining), std::chrono::milliseconds(1)));
       grpc::Status status = rpc(*Stub(endpoint), ctx, resp);
       bool redirected = false;
+      bool sleep_first = false;
       if (!status.ok()) {
         last_error = endpoint + ": " + status.error_message();
+        maybe_applied = status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED;
+        std::lock_guard lock(mutex);
+        if (leader == endpoint) {
+          leader.clear();
+        }
       } else if (resp.code() == v1::OK) {
         Result result;
         result.ok = true;
+        result.retried = retried;
         fill(resp, result);
         std::lock_guard lock(mutex);
         leader = endpoint;
@@ -75,8 +94,11 @@ struct KvClient::Impl {
       } else if (resp.code() == v1::NOT_LEADER) {
         last_error = endpoint + ": not leader";
         const std::string& hint = resp.leader_address();
-        if (!hint.empty() && hint != endpoint) {
-          auto known = std::find(list.begin(), list.end(), hint);
+        // Hints are trusted (same trust domain); a hostile server could steer the client.
+        // The list grows by at most 16 hinted endpoints, further hints are ignored.
+        auto known = std::find(list.begin(), list.end(), hint);
+        if (!hint.empty() && hint != endpoint &&
+            (known != list.end() || list.size() < initial_endpoints + 16)) {
           if (known == list.end()) {
             list.push_back(hint);
             std::lock_guard lock(mutex);
@@ -87,18 +109,29 @@ struct KvClient::Impl {
           }
           index = static_cast<std::size_t>(known - list.begin());
           redirected = true;
+          ++consecutive_redirects;
+          // 2nd+ consecutive redirect or a target already tried: back off, else mutual redirects spin.
+          sleep_first = consecutive_redirects >= 2 ||
+                        std::find(tried.begin(), tried.end(), hint) != tried.end();
         }
       } else {
         last_error = endpoint + ": timeout or unavailable";
+        maybe_applied = true;
       }
       if (!redirected) {
+        consecutive_redirects = 0;
         index = (index + 1) % list.size();
+        ++failures_in_pass;
+        if (failures_in_pass >= list.size()) {
+          failures_in_pass = 0;
+          sleep_first = true;
+        }
       }
       auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
         break;
       }
-      if (!redirected) {
+      if (sleep_first) {
         std::this_thread::sleep_for(std::min(
             backoff, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)));
         backoff = std::min(backoff * 2, std::chrono::milliseconds(500));
@@ -122,6 +155,7 @@ KvClient::KvClient(std::vector<std::string> endpoints, std::chrono::milliseconds
   impl_->rpc_timeout = rpc_timeout;
   impl_->retry_deadline = retry_deadline;
   impl_->endpoints = std::move(endpoints);
+  impl_->initial_endpoints = impl_->endpoints.size();
 }
 KvClient::~KvClient() = default;
 
