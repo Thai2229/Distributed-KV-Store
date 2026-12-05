@@ -1,0 +1,31 @@
+# Development setup only: nodes listen on non-loopback addresses inside the
+# network with no TLS or authentication. Host ports are bound to 127.0.0.1.
+x-node: &node
+  build: .
+  image: kvstore
+  networks: [kv]
+
+services:
+  kv1:
+    <<: *node
+    command: ["--id", "1", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--peers", "2=kv2:50051,3=kv3:50051"]
+    ports: ["127.0.0.1:50051:50051"]
+    volumes: ["kv1-data:/data"]
+  kv2:
+    <<: *node
+    command: ["--id", "2", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--peers", "1=kv1:50051,3=kv3:50051"]
+    ports: ["127.0.0.1:50052:50051"]
+    volumes: ["kv2-data:/data"]
+  kv3:
+    <<: *node
+    command: ["--id", "3", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--peers", "1=kv1:50051,2=kv2:50051"]
+    ports: ["127.0.0.1:50053:50051"]
+    volumes: ["kv3-data:/data"]
+
+networks:
+  kv:
+
+volumes:
+  kv1-data:
+  kv2-data:
+  kv3-data:

@@ -19,3 +19,7 @@ jobs:
         run: find src include tests -name '*.cpp' -o -name '*.h' | xargs clang-format --dry-run -Werror
       - name: Lint
         run: clang-tidy -p build src/*.cpp tests/*.cpp
+      - name: Docker build
+        run: docker build -t kvstore .
+      - name: Compose config
+        run: docker compose config -q
