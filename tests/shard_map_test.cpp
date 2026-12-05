@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,14 @@ TEST(SlotOfTest, EmbeddedNulIsHashed) {
   EXPECT_NE(SlotOf(std::string("a\0b", 3)), SlotOf(std::string("a\0c", 3)));
 }
 
+ShardMap MustParse(const std::string& spec) {
+  std::optional<ShardMap> m = ShardMap::Parse(spec);
+  if (!m.has_value()) {
+    throw std::runtime_error("spec should parse: " + spec);
+  }
+  return *m;
+}
+
 std::string SpecFor(int n) {
   std::string spec;
   for (int i = 0; i < n; ++i) {
@@ -84,14 +93,13 @@ TEST(ShardMapTest, SingleIsOneShardNoEndpoints) {
 
 TEST(ShardMapTest, RangesAreContiguousBalancedAndCoverAllSlots) {
   for (int n = 1; n <= 64; ++n) {
-    auto m = ShardMap::Parse(SpecFor(n));
-    ASSERT_TRUE(m.has_value()) << n;
+    ShardMap m = MustParse(SpecFor(n));
     const auto count = static_cast<uint32_t>(n);
-    ASSERT_EQ(m->ShardCount(), count);
+    ASSERT_EQ(m.ShardCount(), count);
     std::vector<uint32_t> counts(count, 0);
     uint32_t prev = 0;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
-      uint32_t shard = m->ShardOfSlot(slot);
+      uint32_t shard = m.ShardOfSlot(slot);
       ASSERT_LT(shard, count);
       ASSERT_GE(shard, prev) << "ranges must be contiguous and ascending";
       prev = shard;
@@ -101,7 +109,7 @@ TEST(ShardMapTest, RangesAreContiguousBalancedAndCoverAllSlots) {
       uint32_t lo = i * kSlots / count;
       uint32_t hi = (i + 1) * kSlots / count;
       EXPECT_EQ(counts[i], hi - lo) << n << "/" << i;
-      EXPECT_EQ(m->ShardOfSlot(lo), i);
+      EXPECT_EQ(m.ShardOfSlot(lo), i);
     }
     auto [mn, mx] = std::minmax_element(counts.begin(), counts.end());
     EXPECT_LE(*mx - *mn, 1u) << n;
@@ -109,45 +117,41 @@ TEST(ShardMapTest, RangesAreContiguousBalancedAndCoverAllSlots) {
 }
 
 TEST(ShardMapTest, ShardOfMatchesSlotOf) {
-  auto m = ShardMap::Parse(SpecFor(5));
-  ASSERT_TRUE(m.has_value());
-  EXPECT_EQ(m->ShardOf("greeting"), m->ShardOfSlot(246));
-  EXPECT_EQ(m->ShardOf("greeting"), m->ShardOf("greeting"));
+  ShardMap m = MustParse(SpecFor(5));
+  EXPECT_EQ(m.ShardOf("greeting"), m.ShardOfSlot(246));
+  EXPECT_EQ(m.ShardOf("greeting"), m.ShardOf("greeting"));
 }
 
 TEST(ShardMapTest, KeyDistributionIsNearUniformForThreeShards) {
-  auto m = ShardMap::Parse(SpecFor(3));
-  ASSERT_TRUE(m.has_value());
+  ShardMap m = MustParse(SpecFor(3));
   std::mt19937_64 rng(42);
   std::vector<int> counts(3, 0);
   const int kKeys = 100000;
   for (int i = 0; i < kKeys; ++i) {
-    ++counts[m->ShardOf("key-" + std::to_string(rng()))];
+    ++counts[m.ShardOf("key-" + std::to_string(rng()))];
   }
   for (int c : counts) {
-    EXPECT_GT(c, kKeys / 3 * 0.8);
-    EXPECT_LT(c, kKeys / 3 * 1.2);
+    EXPECT_GT(c, kKeys * 0.8 / 3);
+    EXPECT_LT(c, kKeys * 1.2 / 3);
   }
 }
 
 TEST(ShardMapTest, ParsesTwoShardSpec) {
-  auto m = ShardMap::Parse("0=a:1,b:2,c:3;1=d:4,e:5,f:65535");
-  ASSERT_TRUE(m.has_value());
-  EXPECT_EQ(m->ShardCount(), 2u);
-  EXPECT_EQ(m->Endpoints(0), (std::vector<std::string>{"a:1", "b:2", "c:3"}));
-  EXPECT_EQ(m->Endpoints(1), (std::vector<std::string>{"d:4", "e:5", "f:65535"}));
-  EXPECT_EQ(m->ShardOfSlot(127), 0u);
-  EXPECT_EQ(m->ShardOfSlot(128), 1u);
+  ShardMap m = MustParse("0=a:1,b:2,c:3;1=d:4,e:5,f:65535");
+  EXPECT_EQ(m.ShardCount(), 2u);
+  EXPECT_EQ(m.Endpoints(0), (std::vector<std::string>{"a:1", "b:2", "c:3"}));
+  EXPECT_EQ(m.Endpoints(1), (std::vector<std::string>{"d:4", "e:5", "f:65535"}));
+  EXPECT_EQ(m.ShardOfSlot(127), 0u);
+  EXPECT_EQ(m.ShardOfSlot(128), 1u);
 }
 
 TEST(ShardMapTest, OutOfRangeThrows) {
-  auto m = ShardMap::Parse("0=a:1;1=b:2");
-  ASSERT_TRUE(m.has_value());
-  EXPECT_THROW(m->ShardOfSlot(kSlots), std::out_of_range);
-  EXPECT_THROW(m->ShardOfSlot(UINT32_MAX), std::out_of_range);
-  EXPECT_THROW(m->Endpoints(2), std::out_of_range);
-  EXPECT_NO_THROW(m->ShardOfSlot(kSlots - 1));
-  EXPECT_NO_THROW(m->Endpoints(1));
+  ShardMap m = MustParse("0=a:1;1=b:2");
+  EXPECT_THROW(m.ShardOfSlot(kSlots), std::out_of_range);
+  EXPECT_THROW(m.ShardOfSlot(UINT32_MAX), std::out_of_range);
+  EXPECT_THROW(m.Endpoints(2), std::out_of_range);
+  EXPECT_NO_THROW(m.ShardOfSlot(kSlots - 1));
+  EXPECT_NO_THROW(m.Endpoints(1));
   EXPECT_THROW(ShardMap::Single().Endpoints(1), std::out_of_range);
 }
 
