@@ -6,8 +6,9 @@
 namespace kvstore {
 
 // Bitwise CRC32 (IEEE, reflected). shortcut: no lookup table, upgrade if replay speed matters.
-inline std::uint32_t Crc32(std::string_view data) {
-  std::uint32_t crc = 0xFFFFFFFFu;
+// Pass a previous result as `prev` to continue over more data: Crc32(b, Crc32(a)) == Crc32(a + b).
+inline std::uint32_t Crc32(std::string_view data, std::uint32_t prev = 0) {
+  std::uint32_t crc = ~prev;
   for (unsigned char c : data) {
     crc ^= c;
     for (int i = 0; i < 8; ++i) {

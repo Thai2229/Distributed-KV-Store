@@ -60,12 +60,15 @@ std::string KvStore::Serialize() const {
   std::shared_lock lock(mutex_);
   std::vector<const std::pair<const std::string, std::string>*> entries;
   entries.reserve(map_.size());
+  std::size_t total = 8;
   for (const auto& kv : map_) {
     entries.push_back(&kv);
+    total += 8 + kv.first.size() + kv.second.size();
   }
   std::sort(entries.begin(), entries.end(),
             [](const auto* x, const auto* y) { return x->first < y->first; });
   std::string out;
+  out.reserve(total);
   PutLe(out, entries.size(), 8);
   for (const auto* kv : entries) {
     PutLe(out, kv->first.size(), 4);
@@ -82,11 +85,11 @@ void KvStore::Restore(std::string_view data) {
   }
   std::uint64_t count = GetLe(data, 0, 8);
   std::size_t off = 8;
-  if (count > (data.size() - off) / 8) {
+  if (count > kMaxSnapshotEntries || count > (data.size() - off) / 8) {
     throw std::runtime_error("snapshot count exceeds data");
   }
   std::unordered_map<std::string, std::string> parsed;
-  parsed.reserve(count);
+  parsed.reserve(std::min<std::uint64_t>(count, 65536));
   for (std::uint64_t i = 0; i < count; ++i) {
     const std::array<std::size_t, 2> maxes = {kMaxKeyBytes, kMaxValueBytes};
     std::array<std::size_t, 2> lens{};
@@ -97,7 +100,7 @@ void KvStore::Restore(std::string_view data) {
       }
       lens[j] = GetLe(data, off, 4);
       off += 4;
-      if (lens[j] > maxes[j] || lens[j] > data.size() - off) {
+      if ((j == 0 && lens[j] == 0) || lens[j] > maxes[j] || lens[j] > data.size() - off) {
         throw std::runtime_error("snapshot entry length invalid");
       }
       parts[j] = data.substr(off, lens[j]);

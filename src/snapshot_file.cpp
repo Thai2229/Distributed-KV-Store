@@ -1,12 +1,14 @@
 #include "kvstore/snapshot_file.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#include <array>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 #include "kvstore/crc32.h"
 
@@ -36,7 +38,7 @@ std::uint64_t GetLe(const std::string& data, std::size_t off, int bytes) {
   return v;
 }
 
-void WriteAllFd(int fd, const std::string& buf) {
+void WriteAllFd(int fd, std::string_view buf) {
   for (std::size_t done = 0; done < buf.size();) {
     ssize_t n = ::write(fd, buf.data() + done, buf.size() - done);
     if (n < 0 && errno == EINTR) {
@@ -67,22 +69,28 @@ void FsyncDir(const std::filesystem::path& dir) {
 
 void WriteSnapshotFile(const std::filesystem::path& path, std::uint64_t last_index,
                        std::uint64_t last_term, std::string_view data) {
+  if (data.size() > kMaxSnapshotBytes) {
+    throw std::runtime_error("snapshot too large");
+  }
   std::string buf = "KVSN";
   PutLe(buf, 1, 4);
   PutLe(buf, last_index, 8);
   PutLe(buf, last_term, 8);
   PutLe(buf, data.size(), 8);
-  PutLe(buf, Crc32(data), 4);
-  buf.append(data);
+  PutLe(buf, Crc32(data, Crc32(buf)), 4);
 
   std::filesystem::path tmp = path;
   tmp += ".tmp";
-  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (::unlink(tmp.c_str()) != 0 && errno != ENOENT) {
+    Fail("unlink snapshot tmp");
+  }
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) {
     Fail("open snapshot tmp");
   }
   try {
     WriteAllFd(fd, buf);
+    WriteAllFd(fd, data);
     if (::fdatasync(fd) != 0) {
       Fail("fdatasync snapshot");
     }
@@ -109,17 +117,30 @@ void WriteSnapshotFile(const std::filesystem::path& path, std::uint64_t last_ind
 }
 
 std::optional<SnapshotFile> ReadSnapshotFile(const std::filesystem::path& path) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0 && errno == ENOENT) {
     return std::nullopt;
   }
   if (fd < 0) {
     Fail("open snapshot");
   }
-  std::string raw;
-  std::array<char, 65536> chunk;
-  for (;;) {
-    ssize_t n = ::read(fd, chunk.data(), chunk.size());
+  struct stat st;
+  if (::fstat(fd, &st) != 0) {
+    int err = errno;
+    ::close(fd);
+    errno = err;
+    Fail("fstat snapshot");
+  }
+  // The header's data_len is only checked below; cap what we buffer meanwhile.
+  if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+      static_cast<std::uint64_t>(st.st_size) > kHeader + kMaxSnapshotBytes) {
+    ::close(fd);
+    throw std::runtime_error("snapshot is not a regular file or too large");
+  }
+  std::string raw(static_cast<std::size_t>(st.st_size), '\0');
+  std::size_t done = 0;
+  while (done < raw.size()) {
+    ssize_t n = ::read(fd, raw.data() + done, raw.size() - done);
     if (n < 0 && errno == EINTR) {
       continue;
     }
@@ -132,14 +153,10 @@ std::optional<SnapshotFile> ReadSnapshotFile(const std::filesystem::path& path) 
     if (n == 0) {
       break;
     }
-    raw.append(chunk.data(), static_cast<std::size_t>(n));
-    // The header's data_len is only checked below; cap what we buffer meanwhile.
-    if (raw.size() > kHeader + kMaxSnapshotBytes) {
-      ::close(fd);
-      throw std::runtime_error("snapshot too large");
-    }
+    done += static_cast<std::size_t>(n);
   }
   ::close(fd);
+  raw.resize(done);
 
   if (raw.size() < kHeader || raw.compare(0, 4, "KVSN") != 0 || GetLe(raw, 4, 4) != 1) {
     throw std::runtime_error("snapshot header invalid");
@@ -148,10 +165,12 @@ std::optional<SnapshotFile> ReadSnapshotFile(const std::filesystem::path& path) 
   if (data_len > kMaxSnapshotBytes || raw.size() - kHeader != data_len) {
     throw std::runtime_error("snapshot length invalid");
   }
-  SnapshotFile out{GetLe(raw, 8, 8), GetLe(raw, 16, 8), raw.substr(kHeader)};
-  if (Crc32(out.data) != GetLe(raw, 32, 4)) {
+  std::string_view view = raw;
+  if (Crc32(view.substr(kHeader), Crc32(view.substr(0, kHeader - 4))) != GetLe(raw, 32, 4)) {
     throw std::runtime_error("snapshot crc mismatch");
   }
+  SnapshotFile out{GetLe(raw, 8, 8), GetLe(raw, 16, 8), std::move(raw)};
+  out.data.erase(0, kHeader);
   return out;
 }
 

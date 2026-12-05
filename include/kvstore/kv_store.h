@@ -22,7 +22,8 @@ class KvStore {
   // Deterministic binary snapshot: [u64 count] then per entry (sorted by key)
   // [u32 key_len][key][u32 value_len][value], little endian.
   std::string Serialize() const;
-  // Replaces all contents. Throws std::runtime_error on malformed data, store unchanged.
+  // Replaces all contents. Throws std::runtime_error on malformed data (or std::bad_alloc),
+  // store unchanged.
   void Restore(std::string_view data);
 
  private:
