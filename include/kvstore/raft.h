@@ -65,6 +65,8 @@ struct InstallSnapshotArgs {
   uint64_t offset;
   std::string data;
   bool done;
+  uint64_t total_size = 0;  // size of the whole snapshot; the same on every chunk
+  uint32_t data_crc = 0;    // Crc32 of the whole snapshot; the same on every chunk
 };
 
 struct InstallSnapshotReply {

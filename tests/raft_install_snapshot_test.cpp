@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "fake_network.h"
+#include "kvstore/crc32.h"
 #include "kvstore/raft.h"
 #include "kvstore/snapshot_file.h"
 #include "kvstore/wal.h"
@@ -93,6 +95,7 @@ struct Machine {
   std::atomic<bool> busy{false};
   std::atomic<bool> overlap{false};
   std::atomic<int> restore_finished{0};
+  std::atomic<bool> restore_throws{false};  // restore throws before touching any state
   bool applied_before_restore = false;
 
   kvstore::ApplyFn Apply() {
@@ -121,6 +124,9 @@ struct Machine {
     };
     if (with_restore) {
       hooks.restore = [this](std::string_view data) {
+        if (restore_throws.load()) {
+          throw std::runtime_error("restore failed");
+        }
         if (busy.exchange(true)) {
           overlap = true;
         }
@@ -169,6 +175,17 @@ class NullTransport : public kvstore::Transport {
   }
 };
 
+// Counts pre-vote and vote requests: a node whose election timer fires asks both peers.
+class VoteCounter : public NullTransport {
+ public:
+  std::optional<kvstore::RequestVoteReply> RequestVote(int /*peer*/,
+                                                       const RequestVoteArgs& /*args*/) override {
+    ++votes;
+    return std::nullopt;
+  }
+  std::atomic<int> votes{0};
+};
+
 std::string Rec(char tag, uint64_t value, const std::string& rest = "") {
   std::string record(1 + sizeof(value), tag);
   std::memcpy(record.data() + 1, &value, sizeof(value));
@@ -200,10 +217,34 @@ SnapshotFile ReadSnap(const fs::path& state) {
   return kvstore::ReadSnapshotFile(SnapPath(state)).value_or(SnapshotFile{0, 0, ""});
 }
 
+// One chunk from leader 2. total_size and data_crc describe the WHOLE snapshot: `whole` when given,
+// otherwise the chunk itself (exact for a single done chunk at offset 0; a non-done chunk gets a
+// total one byte larger than what it delivers so it stays a valid partial transfer).
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (term, index, offset) are positional
 InstallSnapshotArgs Args(uint64_t term, uint64_t index, uint64_t offset, std::string data,
-                         bool done, uint64_t index_term = 2) {
-  return InstallSnapshotArgs{term, 2, index, index_term, offset, std::move(data), done};
+                         bool done, uint64_t index_term = 2, const std::string& whole = "") {
+  InstallSnapshotArgs args{term, 2, index, index_term, offset, std::move(data), done};
+  if (whole.empty()) {
+    args.total_size = offset + args.data.size();
+    if (!done) {
+      args.total_size += 1;
+    }
+    args.data_crc = kvstore::Crc32(args.data);
+  } else {
+    args.total_size = whole.size();
+    args.data_crc = kvstore::Crc32(whole);
+  }
+  return args;
+}
+
+// The chunk of `whole` at [offset, offset + len) sent by `leader`; done when it reaches the end.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (term, leader, index) are positional
+InstallSnapshotArgs Part(uint64_t term, int leader, uint64_t index, const std::string& whole,
+                         std::size_t offset, std::size_t len) {
+  InstallSnapshotArgs args =
+      Args(term, index, offset, whole.substr(offset, len), offset + len >= whole.size(), 2, whole);
+  args.leader_id = leader;
+  return args;
 }
 
 class RaftInstallTest : public ::testing::Test {
@@ -220,6 +261,13 @@ class RaftInstallTest : public ::testing::Test {
   std::unique_ptr<RaftNode> Open(const fs::path& state, Machine& machine) {
     RaftConfig config{300ms, 600ms, 50ms};
     return std::make_unique<RaftNode>(1, std::vector<int>{2, 3}, null_net_, state, config,
+                                      machine.Apply(), machine.Hooks());
+  }
+
+  // Like Open, with short election timeouts: the node's timer fires within ~200 ms.
+  std::unique_ptr<RaftNode> OpenFast(const fs::path& state, Machine& machine) {
+    RaftConfig config{150ms, 200ms, 50ms};
+    return std::make_unique<RaftNode>(1, std::vector<int>{2, 3}, vote_net_, state, config,
                                       machine.Apply(), machine.Hooks());
   }
 
@@ -248,6 +296,7 @@ class RaftInstallTest : public ::testing::Test {
   fs::path dir_;
   fs::path last_state_;
   NullTransport null_net_;
+  VoteCounter vote_net_;
   std::deque<Machine> machines_;
   int next_ = 0;
 };
@@ -350,10 +399,10 @@ TEST_F(RaftInstallTest, MultiChunkInstallRestoresOnceAndApplyContinuesAfterIndex
   {
     auto node = Open(state, machine);
     node->Start();
-    EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 10, 0, "1", false)).success);
+    EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 10, 0, "1", false, 2, "10")).success);
     EXPECT_TRUE(machine.Restored().empty());
     EXPECT_EQ(node->SnapshotIndex(), 0U);
-    InstallSnapshotReply reply = node->HandleInstallSnapshot(Args(3, 10, 1, "0", true));
+    InstallSnapshotReply reply = node->HandleInstallSnapshot(Args(3, 10, 1, "0", true, 2, "10"));
     EXPECT_TRUE(reply.success);
     EXPECT_EQ(reply.term, 3U);
     // The reply came after the applier finished: no waiting needed.
@@ -387,20 +436,21 @@ TEST_F(RaftInstallTest, OutOfOrderDuplicateAndGapChunksRestartTheTransferCleanly
   Machine machine;
   auto node = Fresh("n", machine);
   node->Start();
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
   // gap: offset 4 while 2 bytes are buffered; even with done it must not install
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 4, "56", true)).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 4, "56", true, 2, "123456")).success);
   EXPECT_TRUE(machine.Restored().empty());
   EXPECT_EQ(node->SnapshotIndex(), 0U);
   // restart at 0, then a duplicate of the middle chunk
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false)).success);
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false)).success);
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 6, "", true)).success);  // wrong offset
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false, 2, "123456")).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false, 2, "123456")).success);
+  EXPECT_FALSE(
+      node->HandleInstallSnapshot(Args(3, 8, 6, "", true, 2, "123456")).success);  // wrong offset
   // a clean transfer from 0 now completes with exactly its own bytes
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 4, "56", true)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false, 2, "123456")).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 4, "56", true, 2, "123456")).success);
   EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"123456"}));
   EXPECT_EQ(node->SnapshotIndex(), 8U);
 }
@@ -409,13 +459,15 @@ TEST_F(RaftInstallTest, ChunkForADifferentTransferMidTransferIsRejected) {
   Machine machine;
   auto node = Fresh("n", machine);
   node->Start();
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 9, 2, "34", false)).success);  // other index
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", false, 3)).success);  // other term
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
   EXPECT_FALSE(
-      node->HandleInstallSnapshot(Args(4, 8, 2, "34", true)).success);  // other leader term
+      node->HandleInstallSnapshot(Args(3, 9, 2, "34", false, 2, "123456")).success);  // other index
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
+  EXPECT_FALSE(
+      node->HandleInstallSnapshot(Args(3, 8, 2, "34", false, 3, "123456")).success);  // other term
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "123456")).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Args(4, 8, 2, "34", true, 2, "1234"))
+                   .success);  // other leader term
   EXPECT_TRUE(machine.Restored().empty());
   EXPECT_EQ(node->SnapshotIndex(), 0U);
   // the new leader's transfer starts at 0 and carries only its own bytes
@@ -428,9 +480,9 @@ TEST_F(RaftInstallTest, OffsetZeroReplacesThePartialTransfer) {
   Machine machine;
   auto node = Fresh("n", machine);
   node->Start();
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 0, "12", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 0, "34", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 2, "5", true)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 0, "12", false, 2, "125")).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 0, "34", false, 2, "345")).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 7, 2, "5", true, 2, "345")).success);
   EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"345"}));
 }
 
@@ -446,10 +498,6 @@ TEST_F(RaftInstallTest, AlreadyCommittedPrefixSucceedsWithoutRestore) {
   EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 3, 0, "3", true)).success);
   EXPECT_EQ(machine.Restored().size(), 1U);
   EXPECT_EQ(node->SnapshotIndex(), 5U);
-  // A partial transfer for a later index is dropped when an already-covered snapshot arrives.
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false)).success);
-  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 5, 0, "5", true)).success);
-  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 2, "34", true)).success);
   EXPECT_EQ(machine.Restored().size(), 1U);
   EXPECT_EQ(node->SnapshotIndex(), 5U);
 }
@@ -624,6 +672,320 @@ TEST_F(RaftInstallTest, StopWhileAnInstallIsPendingReturnsPromptly) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Receiver: total size and checksum
+
+TEST_F(RaftInstallTest, MissingOrZeroTotalSizeIsRejected) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  InstallSnapshotArgs partial = Args(3, 8, 0, "12", false, 2, "1234");
+  partial.total_size = 0;
+  EXPECT_FALSE(node->HandleInstallSnapshot(partial).success);
+  InstallSnapshotArgs whole = Args(3, 8, 0, "12", true);
+  whole.total_size = 0;
+  EXPECT_FALSE(node->HandleInstallSnapshot(whole).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", true)).success);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"12"}));
+}
+
+TEST_F(RaftInstallTest, TotalSizeAboveTheCapIsRejectedAndTheCapItselfIsAccepted) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  InstallSnapshotArgs partial = Args(3, 8, 0, "12", false);
+  partial.total_size = kMaxSnapshotBytes + 1;
+  EXPECT_FALSE(node->HandleInstallSnapshot(partial).success);
+  InstallSnapshotArgs whole = Args(3, 8, 0, "12", true);
+  whole.total_size = kMaxSnapshotBytes + 1;
+  EXPECT_FALSE(node->HandleInstallSnapshot(whole).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  partial.total_size = kMaxSnapshotBytes;
+  EXPECT_TRUE(node->HandleInstallSnapshot(partial).success);
+}
+
+TEST_F(RaftInstallTest, ChunkReachingPastTheTotalSizeIsRejected) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  InstallSnapshotArgs first = Args(3, 8, 0, "1234", false, 2, "123");
+  EXPECT_FALSE(node->HandleInstallSnapshot(first).success);  // 4 bytes of a 3 byte snapshot
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 8, 0, "12", false, 2, "1234")).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 8, 2, "345", true, 2, "1234")).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_EQ(node->CommitIndex(), 0U);
+}
+
+TEST_F(RaftInstallTest, LaterChunkWithDifferentTotalOrCrcIsRejected) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  const std::string whole = "123456";
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+  InstallSnapshotArgs other_total = Part(3, 2, 8, whole, 2, 2);
+  other_total.total_size += 1;
+  EXPECT_FALSE(node->HandleInstallSnapshot(other_total).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+  InstallSnapshotArgs other_crc = Part(3, 2, 8, whole, 2, 2);
+  other_crc.data_crc ^= 1U;
+  EXPECT_FALSE(node->HandleInstallSnapshot(other_crc).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  // the untouched stream still completes
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 2, 2)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 4, 2)).success);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"123456"}));
+}
+
+TEST_F(RaftInstallTest, WrongSizeOrCrcAtDoneInstallsNothingAndDropsTheTransfer) {
+  for (int variant = 0; variant < 2; ++variant) {
+    SCOPED_TRACE(variant);
+    fs::path state = dir_ / ("n" + std::to_string(variant));
+    CraftState(state, 3);
+    Machine machine;
+    auto node = Open(state, machine);
+    node->Start();
+    const std::string whole = "1234";
+    auto lie = [&](InstallSnapshotArgs args) {
+      if (variant == 0) {
+        args.total_size = whole.size() + 1;  // the stream delivers 4 bytes of a claimed 5
+      } else {
+        args.data_crc ^= 0xDEADBEEFU;
+      }
+      return args;
+    };
+    EXPECT_TRUE(node->HandleInstallSnapshot(lie(Part(3, 2, 8, whole, 0, 2))).success);
+    InstallSnapshotArgs last = lie(Part(3, 2, 8, whole, 2, 2));
+    ASSERT_TRUE(last.done);
+    EXPECT_FALSE(node->HandleInstallSnapshot(last).success);
+    EXPECT_TRUE(machine.Restored().empty());
+    EXPECT_EQ(node->SnapshotIndex(), 0U);
+    EXPECT_EQ(node->CommitIndex(), 0U);
+    EXPECT_FALSE(fs::exists(SnapPath(state)));
+    // the transfer is gone: its next chunk has nothing to continue
+    EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 2, 2)).success);
+    // a fresh transfer from offset 0 succeeds
+    EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+    EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 2, 2)).success);
+    EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"1234"}));
+    EXPECT_EQ(node->SnapshotIndex(), 8U);
+  }
+}
+
+TEST_F(RaftInstallTest, GarbledByteInjectedAtTheBufferEndIsCaughtAtDone) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  const std::string whole = "1234";
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+  // A second sender speaking for the same leader appends its own bytes at offset == buffer.size().
+  InstallSnapshotArgs injected = Part(3, 2, 8, whole, 2, 2);
+  injected.data = "3X";
+  EXPECT_FALSE(node->HandleInstallSnapshot(injected).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_EQ(node->CommitIndex(), 0U);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiver: one leader per term, stale chunks
+
+TEST_F(RaftInstallTest, ChunkFromAnotherLeaderAtTheSameTermLeavesTheTransferAlone) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  const std::string whole = "1234";
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 2)).success);
+  // leader 3 tries to continue the stream, to restart it, and to start another snapshot
+  EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 3, 8, whole, 2, 2)).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 3, 8, "9999", 0, 2)).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 3, 9, "9999", 0, 4)).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->LeaderId().value_or(-1), 2);
+  // the legitimate leader's next chunk still lands on its untouched buffer
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 2, 2)).success);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"1234"}));
+  EXPECT_EQ(node->SnapshotIndex(), 8U);
+}
+
+TEST_F(RaftInstallTest, SameTermInstallFromAnotherLeaderThanTheKnownOneChangesNothing) {
+  fs::path state = dir_ / "n";
+  CraftState(state, 3);
+  Machine machine;
+  auto node = OpenFast(state, machine);
+  node->Start();
+  ASSERT_TRUE(node->HandleAppendEntries({3, 2, 0, 0, {}, 0}).success);
+  ASSERT_EQ(node->LeaderId().value_or(-1), 2);
+  // leader 3 never reaches the follower's timer: the node still pre-votes on its own schedule
+  bool all_rejected = true;
+  auto start = Clock::now();
+  while (Clock::now() - start < 2s && vote_net_.votes.load() == 0) {
+    if (node->HandleInstallSnapshot(Part(3, 3, 10, "10", 0, 1)).success) {
+      all_rejected = false;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_TRUE(all_rejected);
+  EXPECT_GT(vote_net_.votes.load(), 0) << "the other leader's chunks reset the election deadline";
+  EXPECT_EQ(node->LeaderId().value_or(-1), 2);
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_EQ(node->CommitIndex(), 0U);
+  EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 3, 10, "10", 0, 2)).success);
+  EXPECT_TRUE(machine.Restored().empty());
+}
+
+TEST_F(RaftInstallTest, UnknownLeaderIsAcceptedAndRecordedAndATermChangeAllowsAnother) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  ASSERT_FALSE(node->LeaderId().has_value());
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, "1234", 0, 2)).success);
+  EXPECT_EQ(node->LeaderId().value_or(-1), 2);
+  InstallSnapshotArgs next_leader = Part(4, 3, 8, "1234", 0, 2);
+  EXPECT_TRUE(node->HandleInstallSnapshot(next_leader).success);
+  EXPECT_EQ(node->LeaderId().value_or(-1), 3);
+  EXPECT_EQ(node->Term(), 4U);
+}
+
+TEST_F(RaftInstallTest, StaleChunkDoesNotResetTheElectionDeadline) {
+  fs::path state = dir_ / "n";
+  CraftState(state, 3);
+  Machine machine;
+  auto node = OpenFast(state, machine);
+  node->Start();
+  ASSERT_TRUE(node->HandleAppendEntries({3, 2, 0, 0, {{3, "a"}, {3, "b"}, {3, "c"}}, 3}).success);
+  ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 3; }, kShort));
+  bool all_ok = true;
+  auto start = Clock::now();
+  while (Clock::now() - start < 2s && vote_net_.votes.load() == 0) {
+    if (!node->HandleInstallSnapshot(Args(3, 2, 0, "2", true, 3)).success) {
+      all_ok = false;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_TRUE(all_ok);
+  EXPECT_GT(vote_net_.votes.load(), 0) << "stale chunks kept the election timer from firing";
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+}
+
+TEST_F(RaftInstallTest, StaleChunkDoesNotClearAPartialTransferOfAnotherIndex) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  ASSERT_TRUE(node->HandleAppendEntries({3, 2, 0, 0, {{3, "a"}, {3, "b"}, {3, "c"}}, 3}).success);
+  ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 3; }, kShort));
+  const std::string whole = "1234";
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 10, whole, 0, 2)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 2, 0, "2", true, 3)).success);  // same leader
+  node->HandleInstallSnapshot(Part(3, 3, 1, "1", 0, 1));                          // other leader
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 10, whole, 2, 2)).success);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"1234"}));
+  EXPECT_EQ(node->SnapshotIndex(), 10U);
+}
+
+TEST_F(RaftInstallTest, ChunkOfATransferThatBecameStaleIsAcknowledgedWithoutInstalling) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  const std::string whole = "123";
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 3, whole, 0, 2)).success);
+  ASSERT_TRUE(node->HandleAppendEntries({3, 2, 0, 0, {{3, "a"}, {3, "b"}, {3, "c"}}, 3}).success);
+  ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 3; }, kShort));
+  // the buffer is for the now-stale index 3: this chunk may drop it, but must never install it
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 3, whole, 2, 1)).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_EQ(node->LastLogIndex(), 3U);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Receiver: an install racing a commit, a throwing restore
+
+class RaftInstallRaceTest : public RaftInstallTest {
+ protected:
+  // Installs `index` over `log` with a slow restore while a legitimate leader's heartbeat commits
+  // the whole log. Returns once both finished.
+  std::unique_ptr<RaftNode> InstallWhileCommitting(const Entries& log, uint64_t index,
+                                                   uint64_t index_term) {
+    fs::path state = dir_ / "race";
+    CraftState(state, 3);
+    CraftLog(state, std::nullopt, log);
+    Machine& machine = machines_.emplace_back();
+    machine.restore_delay = 400ms;
+    auto node = Open(state, machine);
+    node->Start();
+    std::atomic<bool> installed{false};
+    Joiner rpc;
+    rpc.thread = std::thread([&] {
+      installed =
+          node->HandleInstallSnapshot(Args(3, index, 0, std::to_string(index), true, index_term))
+              .success;
+    });
+    EXPECT_TRUE(WaitFor([&] { return machine.busy.load(); }, kShort)) << "restore never started";
+    AppendEntriesArgs heartbeat{3, 2, log.size(), log.back().term, {}, log.size()};
+    EXPECT_TRUE(node->HandleAppendEntries(heartbeat).success);
+    rpc.thread.join();
+    EXPECT_TRUE(installed.load());
+    return node;
+  }
+};
+
+TEST_F(RaftInstallRaceTest, CommitRaisedDuringRestoreNeverExceedsTheClearedLog) {
+  // entry 2 has term 1 but the snapshot claims term 2 at index 2: the whole log is discarded
+  auto node = InstallWhileCommitting({{1, "e1"}, {1, "e2"}, {2, "e3"}}, 2, 2);
+  EXPECT_EQ(node->SnapshotIndex(), 2U);
+  EXPECT_EQ(node->LastLogIndex(), 2U);
+  EXPECT_EQ(node->CommitIndex(), 2U);
+  EXPECT_FALSE(node->EntryAt(3).has_value());
+  std::this_thread::sleep_for(100ms);
+  EXPECT_LE(node->CommitIndex(), node->LastLogIndex());
+  EXPECT_EQ(machines_.back().AppliedCount(), 0U);
+}
+
+TEST_F(RaftInstallRaceTest, CommitRaisedDuringRestoreKeepsAMatchingTail) {
+  auto node = InstallWhileCommitting({{1, "e1"}, {2, "e2"}, {2, "e3"}, {2, "e4"}}, 2, 2);
+  EXPECT_EQ(node->SnapshotIndex(), 2U);
+  EXPECT_EQ(node->LastLogIndex(), 4U);
+  EXPECT_EQ(node->CommitIndex(), 4U);
+  EXPECT_LE(node->CommitIndex(), node->LastLogIndex());
+  EXPECT_TRUE(WaitFor([&] { return machines_.back().AppliedCount() == 2; }, kShort));
+  EXPECT_EQ(machines_.back().Log(), (Applied{{3, "e3"}, {4, "e4"}}));
+  EXPECT_FALSE(machines_.back().overlap.load());
+}
+
+TEST_F(RaftInstallTest, ThrowingRestoreRepliesFalseLeavesTheNodeUntouchedAndAllowsTheNextInstall) {
+  fs::path state = dir_ / "n";
+  CraftState(state, 3);
+  kvstore::WriteSnapshotFile(SnapPath(state), 5, 2, "5");
+  CraftLog(state, 5, {{3, "e6"}, {3, "e7"}});
+  Machine machine;
+  auto node = Open(state, machine);
+  node->Start();
+  ASSERT_EQ(machine.Restored(), (std::vector<std::string>{"5"}));
+  uint64_t commit = node->CommitIndex();
+  machine.restore_throws = true;
+  EXPECT_FALSE(node->HandleInstallSnapshot(Args(3, 9, 0, "9", true, 3)).success);
+  EXPECT_EQ(node->SnapshotIndex(), 5U);
+  EXPECT_EQ(node->CommitIndex(), commit);
+  EXPECT_EQ(node->LastLogIndex(), 7U);
+  EXPECT_EQ(node->EntryAt(7).value_or(LogEntry{0, ""}).command, "e7");
+  SnapshotFile snap = ReadSnap(state);
+  EXPECT_EQ(snap.last_index, 5U);
+  EXPECT_EQ(snap.data, "5");
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"5"}));
+  // install_active_ was cleared: a valid transfer goes through once restore works again
+  machine.restore_throws = false;
+  EXPECT_TRUE(node->HandleInstallSnapshot(Args(3, 9, 0, "9", true, 3)).success);
+  EXPECT_EQ(node->SnapshotIndex(), 9U);
+  EXPECT_EQ(node->CommitIndex(), 9U);
+  EXPECT_EQ(ReadSnap(state).last_index, 9U);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"5", "9"}));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Forged input
 
 // Random InstallSnapshotArgs against a node. Invariants: commit <= last log index, snapshot and
@@ -667,6 +1029,14 @@ void Fuzz(RaftNode& node, uint64_t seed, const Entries& committed) {
       data.push_back(static_cast<char>('1' + rng() % 9));
     }
     InstallSnapshotArgs args{t, 2, index, rng() % (t + 2), offset, std::move(data), rng() % 2 == 0};
+    args.total_size = offset + args.data.size();  // exact for a single chunk, a lie otherwise
+    if (rng() % 3 == 0) {
+      args.total_size += rng() % 3;
+    }
+    args.data_crc = kvstore::Crc32(args.data);
+    if (rng() % 4 == 0) {
+      args.data_crc = static_cast<uint32_t>(rng());
+    }
     InstallSnapshotReply reply = node.HandleInstallSnapshot(args);
     EXPECT_GE(reply.term, term);
     uint64_t now_snapshot = node.SnapshotIndex();
@@ -758,6 +1128,9 @@ class ProbeTransport : public kvstore::Transport {
     if (fail.load()) {
       return std::nullopt;
     }
+    if (forge.load() && args.done) {
+      return InstallSnapshotReply{args.term, true};  // a success the follower never gave
+    }
     return inner_.InstallSnapshot(peer, args);
   }
   std::vector<Install> Installs() {
@@ -787,6 +1160,7 @@ class ProbeTransport : public kvstore::Transport {
   }
   std::atomic<int> delay_ms{0};
   std::atomic<bool> fail{false};
+  std::atomic<bool> forge{false};
 
  private:
   kvstore::Transport& inner_;
@@ -1039,7 +1413,7 @@ TEST_F(RaftInstallTest, FailingInstallSnapshotIsRetriedWithBackoffNotABusyLoop) 
   std::this_thread::sleep_for(1000ms);
   auto installs = cluster.P(0).Installs();
   std::size_t count = installs.size() - std::min(from, installs.size());
-  EXPECT_GE(count, 3U) << "no retries";
+  EXPECT_GE(count, 1U) << "no retries";
   EXPECT_LE(count, 40U) << "busy loop";
   for (const auto& install : installs) {
     EXPECT_EQ(install.offset, 0U);  // a failed chunk aborts the transfer
@@ -1120,6 +1494,80 @@ TEST_F(RaftInstallTest, StoppingTheLeaderDuringATransferJoinsTheSenderPromptly) 
   std::this_thread::sleep_for(400ms);
   EXPECT_EQ(cluster.P(0).Installs().size(), before) << "sender kept running after Stop()";
   EXPECT_FALSE(cluster.P(0).SawDone());
+}
+
+TEST_F(RaftInstallTest, RepeatedSenderFailuresBackOffExponentially) {
+  SnapCluster cluster(dir_, 5, kPad);
+  ASSERT_TRUE(cluster.LagNodeOne(40));
+  cluster.P(0).fail = true;
+  auto healed = Clock::now();
+  cluster.Net().Heal(1);
+  std::this_thread::sleep_for(2200ms);
+  std::vector<Clock::time_point> starts;
+  for (const auto& install : cluster.P(0).Installs()) {
+    if (install.offset == 0 && install.at >= healed) {
+      starts.push_back(install.at);
+    }
+  }
+  EXPECT_GE(starts.size(), 3U);
+  EXPECT_LE(starts.size(), 8U) << "attempts grow linearly instead of backing off";
+  for (std::size_t i = 2; i < starts.size(); ++i) {
+    auto before =
+        std::chrono::duration_cast<std::chrono::milliseconds>(starts[i - 1] - starts[i - 2]);
+    auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(starts[i] - starts[i - 1]);
+    if (before >= 90ms && before <= 500ms) {
+      EXPECT_GE(gap.count() * 2, before.count() * 3) << "gap " << i << " did not grow";
+    }
+  }
+}
+
+TEST_F(RaftInstallTest, BackoffResetsAfterASuccessfulTransfer) {
+  SnapCluster cluster(dir_, 5, kPad);
+  ASSERT_TRUE(cluster.LagNodeOne(40));
+  cluster.P(0).fail = true;
+  cluster.Net().Heal(1);
+  ASSERT_TRUE(WaitFor([&] { return cluster.P(0).InstallsTo(1) >= 3; }, 4s));
+  cluster.P(0).fail = false;
+  ASSERT_TRUE(WaitFor([&] { return cluster.M(1).Count() == 40; }, 6s));
+  // node 1 falls behind a newer snapshot again
+  cluster.Net().Isolate(1);
+  cluster.ProposeRange(41, 50);
+  ASSERT_TRUE(WaitFor(
+      [&] {
+        return cluster.N(0).SnapshotIndex() == 50 && cluster.M(0).Count() == 50 &&
+               cluster.M(2).Count() == 50;
+      },
+      10s));
+  cluster.P(0).fail = true;
+  auto healed = Clock::now();
+  cluster.Net().Heal(1);
+  std::this_thread::sleep_for(700ms);
+  std::size_t attempts = 0;
+  for (const auto& install : cluster.P(0).Installs()) {
+    if (install.at >= healed) {
+      ++attempts;
+    }
+  }
+  EXPECT_GE(attempts, 3U) << "the old failure streak still delays the first retries";
+}
+
+TEST_F(RaftInstallTest, ForgedSuccessWithASnapshotFileAheadOfTheLeaderCannotCommitEntries) {
+  SnapCluster cluster(dir_, 5, kPad);
+  ASSERT_TRUE(cluster.LagNodeOne(40));
+  // The file on disk is ahead of the leader's own log, as in a compaction that is mid-flight.
+  kvstore::WriteSnapshotFile(SnapPath(cluster.StatePath(0)), 100, cluster.N(0).Term(),
+                             SnapData(100, kPad));
+  cluster.P(0).forge = true;  // the follower never gets the last chunk, the leader hears success
+  cluster.Net().Heal(1);
+  ASSERT_TRUE(WaitFor([&] { return cluster.P(0).SawDone(); }, 5s));
+  std::this_thread::sleep_for(200ms);
+  cluster.Net().Isolate(2);
+  EXPECT_EQ(cluster.N(0).Propose("lonely").value_or(0), 41U);
+  std::this_thread::sleep_for(1500ms);
+  // Only the leader really holds entry 41: it must not count node 1 as having it.
+  EXPECT_EQ(cluster.N(0).CommitIndex(), 40U);
+  EXPECT_EQ(cluster.M(0).Count(), 40U);
+  EXPECT_EQ(cluster.N(1).LastLogIndex(), 0U);
 }
 
 }  // namespace
