@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import pytest
@@ -28,6 +29,27 @@ def test_unreachable_exits_1() -> None:
     [["get", "k"], ["--endpoints", "a:1"], ["--endpoints", "a:1", "put", "k"], ["--endpoints", ",", "get", "k"]],
 )
 def test_usage_exits_2(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+
+
+def test_non_utf8_argv_and_raw_get_output(start: Any, capfdbinary: Any) -> None:  # noqa: F811
+    fake, addr = start()
+    base = ["--endpoints", addr, "--timeout-ms", "300"]
+    key = os.fsdecode(b"k\xff")  # what Python makes of non-UTF-8 argv bytes
+    fake.data[b"k\xff"] = b"v\xfe\x80"
+    capfdbinary.readouterr()
+    assert main([*base, "get", key]) == 0
+    assert capfdbinary.readouterr().out == b"v\xfe\x80\n"
+    assert main([*base, "put", key, os.fsdecode(b"\xc3")]) == 0
+    assert fake.data[b"k\xff"] == b"\xc3"
+
+
+@pytest.mark.parametrize("argv", [["--endpoints", "a:1", "--endpoints", "b:1", "get", "k"],
+                                  ["--endpoints", "a:1", "--timeout-ms", "5", "--timeout-ms", "6", "get", "k"],
+                                  ["--endp", "a:1", "get", "k"]])
+def test_repeated_or_abbreviated_options_exit_2(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         main(argv)
     assert exc.value.code == 2

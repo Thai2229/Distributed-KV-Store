@@ -1,9 +1,20 @@
 """CLI: python -m kvclient --endpoints a,b,c put|get|delete|status. Exit codes match kvctl."""
 import argparse
+import os
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 from .client import KvClient, KvError
+
+
+class Once(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any,
+                 option_string: str | None = None) -> None:
+        if getattr(self, "seen", False):
+            parser.error(f"{option_string} given more than once")
+        self.seen = True
+        setattr(namespace, self.dest, values)
 
 
 class Parser(argparse.ArgumentParser):
@@ -13,9 +24,9 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = Parser(prog="kvclient")
-    parser.add_argument("--endpoints", required=True, help="host:port,host:port,...")
-    parser.add_argument("--timeout-ms", type=int, default=1000)
+    parser = Parser(prog="kvclient", allow_abbrev=False)
+    parser.add_argument("--endpoints", action=Once, required=True, help="host:port,host:port,...")
+    parser.add_argument("--timeout-ms", action=Once, type=int, default=1000)
     sub = parser.add_subparsers(dest="command", required=True)
     put = sub.add_parser("put")
     put.add_argument("key")
@@ -51,16 +62,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         if args.command == "put":
-            client.put(args.key, args.value)
+            client.put(os.fsencode(args.key), os.fsencode(args.value))
             print("OK")
         elif args.command == "get":
-            result = client.get(args.key)
+            result = client.get(os.fsencode(args.key))
             if not result.found:
                 print("(not found)", file=sys.stderr)
                 return 3
-            print(result.value.decode(errors="replace"))
+            sys.stdout.flush()
+            sys.stdout.buffer.write(result.value + b"\n")
+            sys.stdout.buffer.flush()
         else:
-            result = client.delete(args.key)
+            result = client.delete(os.fsencode(args.key))
             if result.existed:
                 print("deleted")
             elif result.retried:

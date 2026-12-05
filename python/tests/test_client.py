@@ -156,3 +156,53 @@ def test_all_unreachable() -> None:
 def test_needs_endpoints() -> None:
     with pytest.raises(ValueError):
         KvClient([])
+
+
+def redirect_to(hint: str) -> Handler:
+    return lambda r: kv_pb2.GetResponse(code=kv_pb2.NOT_LEADER, leader_address=hint)
+
+
+@pytest.mark.parametrize("hint", ["self", "a\x00b:1", "x" * 100_000, "host:0", "host:65536", "host:abc", ":80",
+                                  "no port", "a b:80", "h" * 300 + ":80", "nocolon"])
+def test_bad_hints_are_ignored(start: Any, hint: str) -> None:
+    fake, addr = start()
+    fake.handler = redirect_to(addr if hint == "self" else hint)
+    client = KvClient([addr], rpc_timeout=0.2, retry_deadline=0.3, max_attempts=5)
+    with pytest.raises(KvError):
+        client.get("k")
+    assert client._endpoints == [addr]
+
+
+def test_hinted_endpoints_are_capped(start: Any) -> None:
+    fake, addr = start()
+    fake.handler = lambda r: kv_pb2.GetResponse(code=kv_pb2.NOT_LEADER, leader_address=f"127.0.0.1:{1000 + fake.calls}")
+    client = KvClient([addr], rpc_timeout=0.2, retry_deadline=3, max_attempts=100)
+    with pytest.raises(KvError):
+        client.get("k")
+    assert len(client._endpoints) == 1 + 16
+
+
+def test_mutual_redirect_ends_at_deadline_without_hammering(start: Any) -> None:
+    a, a_addr = start()
+    b, b_addr = start()
+    a.handler = redirect_to(b_addr)
+    b.handler = redirect_to(a_addr)
+    began = time.monotonic()
+    with pytest.raises(KvError):
+        KvClient([a_addr], rpc_timeout=0.2, retry_deadline=1, max_attempts=1000).get("k")
+    assert time.monotonic() - began < 3
+    assert a.calls + b.calls < 60
+
+
+def test_error_message_truncates_endpoints() -> None:
+    long = "h" * 500 + ":1"
+    with pytest.raises(KvError) as exc:
+        KvClient([long], rpc_timeout=0.1, retry_deadline=0.2, max_attempts=2).get("k")
+    assert len(str(exc.value)) < 400
+
+
+def test_context_manager_closes_channels(start: Any) -> None:
+    _, addr = start()
+    with KvClient([addr]) as client:
+        client.put("k", "v")
+    assert client._stubs == {}

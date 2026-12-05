@@ -17,6 +17,7 @@ except ImportError as e:
     raise ImportError("protobuf stubs missing: run `python gen_stubs.py` in the python/ directory") from e
 
 MAX_HINTED_ENDPOINTS = 16  # same cap as the C++ client: further NOT_LEADER hints are ignored
+MAX_HINT_LEN = 256
 
 
 class KvError(Exception):
@@ -40,6 +41,20 @@ class StatusInfo:
     leader_id: int  # -1 if unknown
     commit_index: int
     last_log_index: int
+
+
+def _plausible(hint: str) -> bool:
+    """host:port with a non-empty host, port 1..65535, no whitespace or control characters."""
+    host, _, port = hint.rpartition(":")
+    return (
+        len(hint) <= MAX_HINT_LEN
+        and hint.isprintable()
+        and " " not in hint
+        and bool(host)
+        and port.isascii()
+        and port.isdigit()
+        and 1 <= int(port) <= 65535
+    )
 
 
 def _bytes(data: str | bytes) -> bytes:
@@ -77,6 +92,20 @@ class KvClient:
         self._leader = ""
         self._lock = threading.Lock()
         self._stubs: dict[str, Any] = {}
+        self._channels: list[grpc.Channel] = []
+
+    def __enter__(self) -> "KvClient":  # noqa: PYI034 (typing.Self needs 3.11)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            for channel in self._channels:
+                channel.close()
+            self._channels.clear()
+            self._stubs.clear()
 
     def put(self, key: str | bytes, value: str | bytes) -> Result:
         """Store value. KvError (or retried=True) means the write is indeterminate, it may have committed."""
@@ -102,7 +131,9 @@ class KvClient:
     def _stub(self, endpoint: str) -> Any:
         with self._lock:
             if endpoint not in self._stubs:
-                self._stubs[endpoint] = kv_pb2_grpc.KvServiceStub(grpc.insecure_channel(endpoint))
+                channel = grpc.insecure_channel(endpoint)
+                self._channels.append(channel)
+                self._stubs[endpoint] = kv_pb2_grpc.KvServiceStub(channel)
             return self._stubs[endpoint]
 
     def _call(self, method: str, request: Any) -> Result:
@@ -132,7 +163,7 @@ class KvClient:
             try:
                 resp = getattr(self._stub(endpoint), method)(request, timeout=timeout)
             except grpc.RpcError as e:
-                last_error = f"{endpoint}: {e.details()}"
+                last_error = f"{endpoint[:64]}: {e.details()}"
                 maybe_applied = e.code() == grpc.StatusCode.DEADLINE_EXCEEDED
                 with self._lock:
                     if self._leader == endpoint:
@@ -150,10 +181,14 @@ class KvClient:
                 if resp.code == kv_pb2.INVALID_ARGUMENT:
                     raise KvError(f"{endpoint}: invalid argument")
                 if resp.code == kv_pb2.NOT_LEADER:
-                    last_error = f"{endpoint}: not leader"
+                    last_error = f"{endpoint[:64]}: not leader"
                     hint = resp.leader_address
                     # Hints are trusted (same trust domain); a hostile server could steer the client.
-                    if hint and hint != endpoint and (hint in endpoints or len(endpoints) < self._initial + MAX_HINTED_ENDPOINTS):
+                    if (
+                        _plausible(hint)
+                        and hint != endpoint
+                        and (hint in endpoints or len(endpoints) < self._initial + MAX_HINTED_ENDPOINTS)
+                    ):
                         if hint not in endpoints:
                             endpoints.append(hint)
                             with self._lock:
@@ -165,7 +200,7 @@ class KvClient:
                         # 2nd+ redirect or an already tried target: back off, else mutual redirects spin.
                         sleep_first = redirects >= 2 or hint in tried
                 else:
-                    last_error = f"{endpoint}: timeout or unavailable"
+                    last_error = f"{endpoint[:64]}: timeout or unavailable"
                     maybe_applied = True
             if not redirected:
                 redirects = 0
@@ -180,4 +215,4 @@ class KvClient:
             if sleep_first:
                 time.sleep(min(backoff, end - now))
                 backoff = min(backoff * 2, 0.5)
-        raise KvError(f"request failed after retries; last error: {last_error}; endpoints tried: {' '.join(tried)}")
+        raise KvError(f"request failed after retries; last error: {last_error[:200]}; endpoints tried: {' '.join(t[:64] for t in tried)}")
