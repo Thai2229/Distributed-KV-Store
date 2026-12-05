@@ -710,21 +710,87 @@ TEST_F(RaftSnapshotTest, InstallSnapshotDuringInFlightSnapshotWinsOverTheStaleOn
   args.data_crc = kvstore::Crc32("50");
   InstallSnapshotReply reply{0, false};
   Joiner installer(std::thread([&] { reply = node->HandleInstallSnapshot(args); }));
-  std::this_thread::sleep_for(300ms);
-  gate.ReleaseAll();  // the stale index-10 serializer finishes after (or during) the install
+  // The install finishes while the stale index-10 serializer is still blocked.
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 50; }, 5s));
+  EXPECT_EQ(ReadSnap(state).last_index, 50U);
+  gate.Release();  // now the stale serializer finishes; a later one blocks again
   installer.thread.join();
   EXPECT_TRUE(reply.success);
-  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 50; }));
-  std::this_thread::sleep_for(300ms);
+  // Entries 51..60 make a new snapshot due; its capture needs the snapshot thread to be idle, so
+  // once it happens the stale job is over and must not have written its file.
+  Entries tail;
+  for (uint64_t i = 51; i <= 60; ++i) {
+    tail.push_back({3, Cmd(i)});
+  }
+  ASSERT_TRUE(node->HandleAppendEntries(AppendEntriesArgs{3, 2, 50, 3, tail, 60}).success);
+  ASSERT_TRUE(WaitFor([&] { return gate.captures.load() == 2; }, 5s)) << "snapshot thread not idle";
+  EXPECT_EQ(gate.Copies(), (std::vector<uint64_t>{10, 60}));
   EXPECT_EQ(node->SnapshotIndex(), 50U);
   EXPECT_EQ(ReadSnap(state).last_index, 50U);
   EXPECT_EQ(ReadSnap(state).data, "50");
-  EXPECT_EQ(node->CommitIndex(), 50U);
+  EXPECT_EQ(node->CommitIndex(), 60U);
+  gate.Release();  // the fresh index-60 snapshot may land
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 60; }, 5s));
   node->Stop();
   Machine again;
   auto reopened = Open(state, again, 10, again.Hooks());
-  EXPECT_EQ(reopened->SnapshotIndex(), 50U);
-  EXPECT_EQ(again.Restored(), (std::vector<std::string>{"50"}));
+  EXPECT_EQ(reopened->SnapshotIndex(), 60U);
+  EXPECT_EQ(again.Restored(), (std::vector<std::string>{"60"}));
+}
+
+// The serializer's captured copy is dead weight once serialize() has returned: it must be freed
+// before the file lock, the node mutex and the file write, not at the end of the job. The install's
+// `installed` hook holds the snapshot file lock (deterministically) while the stale job's
+// serializer returns, so the job is stuck right after serializing.
+TEST_F(RaftSnapshotTest, SnapshotJobReleasesTheCapturedCopyAfterSerializing) {
+  fs::path state = dir_ / "f";
+  Machine machine;
+  SnapGate gate;
+  auto sentinel = std::make_shared<int>(0);
+  std::weak_ptr<int> copy = sentinel;
+  std::atomic<bool> installed_entered{false};
+  std::atomic<bool> installed_release{false};
+  SnapshotHooks hooks = machine.Hooks(false);
+  hooks.capture = [&gate, &sentinel] {
+    std::shared_ptr<int> owned = std::move(sentinel);
+    return std::function<std::string()>([&gate, owned] { return gate.Serialize(10); });
+  };
+  hooks.installed = [&](uint64_t /*index*/) {
+    installed_entered = true;  // the applier holds the snapshot file lock until this returns
+    for (int i = 0; i < 30000 && !installed_release.load(); ++i) {
+      std::this_thread::sleep_for(1ms);
+    }
+  };
+  RaftConfig config{5s, 10s, 50ms};
+  config.snapshot_threshold = 10;
+  auto node = std::make_unique<RaftNode>(1, std::vector<int>{2, 3}, null_net_, state, config,
+                                         machine.Apply(), std::move(hooks));
+  node->Start();
+  GateGuard guard{gate};
+  struct Latch {
+    std::atomic<bool>& flag;
+    ~Latch() { flag = true; }
+  } latch{installed_release};
+  Entries entries;
+  for (uint64_t i = 1; i <= 10; ++i) {
+    entries.push_back({3, Cmd(i)});
+  }
+  ASSERT_TRUE(node->HandleAppendEntries(AppendEntriesArgs{3, 2, 0, 0, entries, 10}).success);
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+
+  InstallSnapshotArgs args{3, 2, 50, 3, 0, "50", true};
+  args.total_size = 2;
+  args.data_crc = kvstore::Crc32("50");
+  InstallSnapshotReply reply{0, false};
+  Joiner installer(std::thread([&] { reply = node->HandleInstallSnapshot(args); }));
+  ASSERT_TRUE(WaitFor([&] { return installed_entered.load(); }, 5s));
+  gate.ReleaseAll();  // serialize() returns; the job now waits for the file lock the install holds
+  EXPECT_TRUE(WaitFor([&] { return copy.expired(); }, 2s))
+      << "the captured copy outlives serialize()";
+  installed_release = true;
+  installer.thread.join();
+  EXPECT_TRUE(reply.success);
+  node->Stop();
 }
 
 TEST_F(RaftSnapshotTest, ThrowingSerializerIsNonFatalLogsOnceAndRetriesAfterTheGate) {

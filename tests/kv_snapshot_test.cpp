@@ -212,6 +212,28 @@ TEST(KvSnapshot, SerializeThrowsWhenKeysAndValuesAlreadyExceedTheSnapshotByteCap
   EXPECT_THROW(store.Serialize(), std::runtime_error);
 }
 
+// The snapshot is [u64 count] + per entry [u32][key][u32][value]: 8 + 8 * entries + key and value
+// bytes. 255 entries of exactly 1 MiB (key + value) plus one entry of 1 MiB - 2056 bytes make 256
+// entries with approx_bytes = 256 MiB - 2056, so the serialized size is
+// 8 + 8 * 256 + 256 MiB - 2056 = exactly kMaxSnapshotBytes: allowed. One more empty-valued entry
+// makes it kMaxSnapshotBytes + 9 although approx_bytes stays under the cap.
+TEST(KvSnapshot, LimitsCountTheSerializedFramingNotJustKeysAndValues) {
+  KvStore store;
+  const std::size_t mib = std::size_t{1024} * 1024;
+  for (int i = 0; i < 255; ++i) {
+    store.Put(std::to_string(1000 + i).substr(1), std::string(mib - 3, 'v'));  // 3-byte keys
+  }
+  store.Put("x", std::string(mib - 2056 - 1, 'w'));
+  ASSERT_EQ(store.Size(), 256u);
+  ASSERT_EQ(store.ApproxBytes(), kvstore::kMaxSnapshotBytes - 2056);
+  EXPECT_NO_THROW((void)store.Capture());  // serialized size == kMaxSnapshotBytes exactly
+
+  store.Put("y", "");
+  ASSERT_LE(store.ApproxBytes(), kvstore::kMaxSnapshotBytes);  // the old check would pass
+  EXPECT_THROW((void)store.Capture(), std::runtime_error);
+  EXPECT_THROW((void)store.Serialize(), std::runtime_error);
+}
+
 class KvSnapshotMalformed : public ::testing::Test {
  protected:
   void SetUp() override {
