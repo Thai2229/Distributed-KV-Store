@@ -120,17 +120,22 @@ void RaftNode::Start() {
   ResetDeadline();
   ticker_ = std::thread([this] { Run(); });
   applier_ = std::thread([this] { ApplyLoop(); });
+  if (hooks_.capture) {
+    snapshot_thread_ = std::thread([this] { SnapshotLoop(); });
+  }
 }
 
 void RaftNode::Stop() {
   std::thread ticker;
   std::thread applier;
+  std::thread snapshot;
   std::vector<std::thread> senders;
   {
     std::lock_guard lock(mutex_);
     stop_ = true;
     ticker = std::move(ticker_);
     applier = std::move(applier_);
+    snapshot = std::move(snapshot_thread_);
     senders = std::move(senders_);
     senders_.clear();
   }
@@ -138,11 +143,18 @@ void RaftNode::Stop() {
   apply_cv_.notify_all();
   read_cv_.notify_all();
   install_cv_.notify_all();
+  snapshot_cv_.notify_all();
   if (ticker.joinable()) {
     ticker.join();
   }
   if (applier.joinable()) {
     applier.join();
+  }
+  // The snapshot thread may sit in a long serializer; Stop waits for it. It never waits for the
+  // applier (only briefly for snapshot_file_mutex_, which the applier drops), so join order is
+  // free.
+  if (snapshot.joinable()) {
+    snapshot.join();
   }
   for (std::thread& sender : senders) {
     if (sender.joinable()) {
@@ -150,6 +162,8 @@ void RaftNode::Stop() {
     }
   }
   std::lock_guard lock(mutex_);
+  snapshot_job_.reset();
+  snapshot_busy_ = false;
   ClearIncoming();
   pending_install_.reset();
   install_active_ = false;
@@ -443,13 +457,18 @@ void RaftNode::ApplyLoop() {
   while (true) {
     apply_cv_.wait(lock, [this] {
       return stop_ || pending_install_.has_value() ||
-             (last_applied_ < commit_index_ && commit_index_ <= LastIndex());
+             (last_applied_ < commit_index_ && commit_index_ <= LastIndex()) ||
+             (hooks_.capture && SnapshotDue());  // a finished snapshot may leave one due
     });
     if (stop_) {
       return;
     }
     if (pending_install_.has_value()) {
       InstallPending(lock);
+      continue;
+    }
+    if (last_applied_ >= commit_index_ || commit_index_ > LastIndex()) {
+      TakeSnapshot(lock);  // woken only because a snapshot is due
       continue;
     }
     uint64_t index = last_applied_ + 1;
@@ -462,17 +481,41 @@ void RaftNode::ApplyLoop() {
     lock.lock();
     last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
     read_cv_.notify_all();
-    if (config_.snapshot_threshold > 0 && hooks_.take) {
-      uint64_t threshold = config_.snapshot_threshold;
-      if (hooks_.approx_bytes) {
-        threshold = std::max(threshold, hooks_.approx_bytes() / 4096);
-      }
-      if (last_applied_ - snapshot_index_ >= threshold &&
-          last_applied_ - snapshot_attempt_ >= threshold) {
-        TakeSnapshot(lock);
-      }
+    if (SnapshotDue()) {
+      TakeSnapshot(lock);
     }
   }
+}
+
+bool RaftNode::SnapshotDue() const {
+  if (config_.snapshot_threshold == 0 || !(hooks_.take || hooks_.capture) || snapshot_busy_) {
+    return false;
+  }
+  uint64_t threshold = config_.snapshot_threshold;
+  if (hooks_.approx_bytes) {
+    threshold = std::max(threshold, hooks_.approx_bytes() / 4096);
+  }
+  return last_applied_ - snapshot_index_ >= threshold &&
+         last_applied_ - snapshot_attempt_ >= threshold;
+}
+
+void RaftNode::NoteSnapshotFailure(uint64_t index, const std::exception& e) {
+  snapshot_attempt_ = index;
+  auto now = std::chrono::steady_clock::now();
+  if (!last_snapshot_warn_.has_value() || now - *last_snapshot_warn_ >= std::chrono::seconds(60)) {
+    last_snapshot_warn_ = now;
+    std::cerr << "raft: snapshot failed: " << e.what() << " (the log keeps growing)\n";
+  }
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (index, term) are distinct
+void RaftNode::CompactLog(uint64_t index, uint64_t term) {
+  // Entries <= commit_index_ are never truncated, so index is still in log_. A rewrite failure is
+  // fail-stop, so memory may change first.
+  log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(index - snapshot_index_));
+  snapshot_index_ = index;
+  snapshot_term_ = term;
+  log_wal_.Rewrite(LogRecords());
 }
 
 // A std::exception from take() or the snapshot write (e.g. over the size limit) skips this attempt:
@@ -483,18 +526,27 @@ void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   uint64_t term = TermAt(index).value_or(0);
   lock.unlock();
   // The applier is the only applier, so the state machine is exactly at index.
+  if (hooks_.capture) {
+    std::function<std::string()> serialize;
+    try {
+      serialize = hooks_.capture();
+    } catch (const std::exception& e) {
+      lock.lock();
+      NoteSnapshotFailure(index, e);
+      return;
+    }
+    lock.lock();
+    snapshot_job_ = SnapshotJob{index, term, install_generation_, std::move(serialize)};
+    snapshot_busy_ = true;
+    snapshot_cv_.notify_one();
+    return;
+  }
   try {
     std::string data = hooks_.take();
     WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
   } catch (const std::exception& e) {
     lock.lock();
-    snapshot_attempt_ = index;
-    auto now = std::chrono::steady_clock::now();
-    if (!last_snapshot_warn_.has_value() ||
-        now - *last_snapshot_warn_ >= std::chrono::seconds(60)) {
-      last_snapshot_warn_ = now;
-      std::cerr << "raft: snapshot failed: " << e.what() << " (the log keeps growing)\n";
-    }
+    NoteSnapshotFailure(index, e);
     return;
   }
   lock.lock();
@@ -502,12 +554,57 @@ void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   if (stop_) {
     return;  // snapshot without a rewritten log is a state recovery handles
   }
-  // Entries <= commit_index_ are never truncated, so index is still in log_. A rewrite failure is
-  // fail-stop, so memory may change first.
-  log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(index - snapshot_index_));
-  snapshot_index_ = index;
-  snapshot_term_ = term;
-  log_wal_.Rewrite(LogRecords());
+  CompactLog(index, term);
+}
+
+void RaftNode::SnapshotLoop() {
+  std::unique_lock lock(mutex_);
+  while (true) {
+    snapshot_cv_.wait(lock, [this] { return stop_ || snapshot_job_.has_value(); });
+    if (stop_ || !snapshot_job_.has_value()) {
+      return;
+    }
+    SnapshotJob job = std::move(*snapshot_job_);
+    snapshot_job_.reset();
+    lock.unlock();
+    RunSnapshot(job);
+    lock.lock();
+    snapshot_busy_ = false;
+    apply_cv_.notify_all();  // the applier may owe the next snapshot
+  }
+}
+
+// Snapshot thread, mutex_ not held. Ordering against InstallPending: both hold snapshot_file_mutex_
+// from before their write of snap_path_ until after they updated snapshot_index_ (and bumped
+// install_generation_), so they never interleave. The staleness check below therefore sees a
+// finished install or none, and a stale snapshot is discarded BEFORE touching the file: an older
+// .snap never replaces a newer one and the log is never rewritten to an older base. Within a job
+// the crash windows are the synchronous ones: snap file durable first, then the log rewrite.
+void RaftNode::RunSnapshot(SnapshotJob& job) {
+  std::unique_lock lock(mutex_, std::defer_lock);
+  std::unique_lock file_lock(snapshot_file_mutex_, std::defer_lock);
+  try {
+    std::string data = job.serialize();
+    file_lock.lock();
+    lock.lock();
+    bool stale = job.generation != install_generation_ || job.index <= snapshot_index_;
+    lock.unlock();
+    if (stale) {
+      return;
+    }
+    WriteSnapshotFile(snap_path_, job.index, job.term,
+                      data);  // durable before the log is rewritten
+  } catch (const std::exception& e) {
+    lock.lock();
+    NoteSnapshotFailure(job.index, e);
+    return;
+  }
+  lock.lock();
+  snapshot_attempt_ = 0;
+  if (stop_) {
+    return;  // snapshot without a rewritten log is a state recovery handles
+  }
+  CompactLog(job.index, job.term);
 }
 
 // A throw from restore leaves everything as it was (see SnapshotHooks); a failed snapshot write is
@@ -535,7 +632,10 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
     } catch (const std::exception&) {
       restored = false;
     }
+    // Held until snapshot_index_ and install_generation_ are updated: see RunSnapshot.
+    std::unique_lock file_lock(snapshot_file_mutex_, std::defer_lock);
     if (restored) {
+      file_lock.lock();
       try {
         WriteSnapshotFile(snap_path_, install.index, install.term, install.data);  // before the log
       } catch (const std::exception& e) {
@@ -565,6 +665,7 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
       }
       snapshot_index_ = install.index;
       snapshot_term_ = install.term;
+      ++install_generation_;
       log_wal_.Rewrite(LogRecords());
       last_applied_ = install.index;
       read_cv_.notify_all();

@@ -175,30 +175,23 @@ struct GateGuard {
   ~GateGuard() { gate.ReleaseAll(); }
 };
 
-// Installs `capture` (and no `take`) into hooks. False, with a failure message, until the field
-// exists.
-template <class Hooks>
-bool SetCapture(Hooks& hooks, Machine& machine, SnapGate& gate) {
-  if constexpr (requires { hooks.capture; }) {
-    hooks.take = nullptr;
-    hooks.capture = [&machine, &gate] {
-      uint64_t copy = 0;
-      {
-        std::lock_guard<std::mutex> lock(machine.mutex);
-        copy = machine.count;
-      }
-      {
-        std::lock_guard<std::mutex> lock(gate.mutex);
-        gate.copies.push_back(copy);
-      }
-      ++gate.captures;
-      return std::function<std::string()>([&gate, copy] { return gate.Serialize(copy); });
-    };
-    return true;
-  } else {
-    ADD_FAILURE() << "SnapshotHooks::capture does not exist yet";
-    return false;
-  }
+// Installs `capture` (and no `take`) into hooks.
+bool SetCapture(SnapshotHooks& hooks, Machine& machine, SnapGate& gate) {
+  hooks.take = nullptr;
+  hooks.capture = [&machine, &gate] {
+    uint64_t copy = 0;
+    {
+      std::lock_guard<std::mutex> lock(machine.mutex);
+      copy = machine.count;
+    }
+    {
+      std::lock_guard<std::mutex> lock(gate.mutex);
+      gate.copies.push_back(copy);
+    }
+    ++gate.captures;
+    return std::function<std::string()>([&gate, copy] { return gate.Serialize(copy); });
+  };
+  return true;
 }
 
 class NullTransport : public kvstore::Transport {
