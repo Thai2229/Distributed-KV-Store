@@ -97,16 +97,10 @@ struct ServerGate {
 };
 
 // Seam: ServerConfig::snapshot_test_gate is called on the snapshot thread inside the serializer of
-// the captured copy, before it serializes. False, with a failure message, until it exists.
-template <class Config>
-bool SetSnapshotGate(Config& config, ServerGate& gate) {
-  if constexpr (requires { config.snapshot_test_gate; }) {
-    config.snapshot_test_gate = [&gate] { gate.Wait(); };
-    return true;
-  } else {
-    ADD_FAILURE() << "ServerConfig::snapshot_test_gate does not exist yet";
-    return false;
-  }
+// the captured copy, before it serializes.
+bool SetSnapshotGate(kvstore::ServerConfig& config, ServerGate& gate) {
+  config.snapshot_test_gate = [&gate] { gate.Wait(); };
+  return true;
 }
 
 class KvServerSnapshotTest : public ::testing::Test {

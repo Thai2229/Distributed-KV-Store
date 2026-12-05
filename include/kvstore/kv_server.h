@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -25,6 +26,8 @@ struct ServerConfig {
   RaftConfig raft = {};
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
+  // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
+  std::function<void()> snapshot_test_gate = {};
 };
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore
@@ -42,10 +45,11 @@ struct ServerConfig {
 //    per entry under the Raft lock.
 //  - Anyone who claims a peer id can replace the whole state machine and the commit index with an
 //    InstallSnapshot (no authentication).
-//  - Snapshot memory: a leader needs about 2x the store size transiently during Serialize; a
-//    follower about 3x during an install (incoming buffer, restored copy, copy of the old state).
-//  - Compaction stalls applies for the duration of Serialize plus the file write (seconds at
-//    hundreds of MiB), so size the store accordingly.
+//  - Snapshot memory: a leader holds the store plus one in-memory copy while a snapshot is in
+//    flight, and the serialized bytes while it writes; a follower needs about 3x during an install
+//    (incoming buffer, restored copy, copy of the old state).
+//  - Compaction pauses applies only for the in-memory copy (O(store), roughly hundreds of ms at
+//    hundreds of MiB); serializing and writing the file run on a snapshot thread.
 //  - A store over 256 MiB or 4M entries never compacts and the log grows (a line on stderr says
 //  so).
 //  - Log compaction is configurable (RaftConfig::snapshot_threshold, 0 = off). A Put covered by an

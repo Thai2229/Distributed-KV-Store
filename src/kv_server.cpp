@@ -354,7 +354,17 @@ void KvServer::Start() {
       SnapshotHooks{[&impl] { return impl.store.Serialize(); },
                     [&impl](std::string_view data) { impl.store.Restore(data); },
                     [&impl] { return impl.store.ApproxBytes(); },
-                    [&impl](uint64_t index) { impl.Installed(index); }});
+                    [&impl](uint64_t index) { impl.Installed(index); },
+                    [&impl] {
+                      std::function<std::string()> serialize = impl.store.Capture();
+                      return std::function<std::string()>([gate = impl.config.snapshot_test_gate,
+                                                           serialize = std::move(serialize)] {
+                        if (gate) {
+                          gate();
+                        }
+                        return serialize();
+                      });
+                    }});
 
   grpc::ServerBuilder builder;
   // No TLS/auth yet: plaintext listener.
