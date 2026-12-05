@@ -1,6 +1,7 @@
 #include "kvstore/kv_store.h"
 
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace kvstore {
@@ -28,5 +29,9 @@ std::size_t KvStore::Size() const {
   std::shared_lock lock(mutex_);
   return map_.size();
 }
+
+std::string KvStore::Serialize() const { return {}; }
+
+void KvStore::Restore(std::string_view) { throw std::runtime_error("not implemented"); }
 
 }  // namespace kvstore

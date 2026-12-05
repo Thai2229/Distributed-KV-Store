@@ -4,6 +4,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace kvstore {
@@ -15,6 +16,11 @@ class KvStore {
   // Returns true if the key existed.
   bool Delete(const std::string& key);
   std::size_t Size() const;
+  // Deterministic binary snapshot: [u64 count] then per entry (sorted by key)
+  // [u32 key_len][key][u32 value_len][value], little endian.
+  std::string Serialize() const;
+  // Replaces all contents. Throws std::runtime_error on malformed data, store unchanged.
+  void Restore(std::string_view data);
 
  private:
   mutable std::shared_mutex mutex_;
