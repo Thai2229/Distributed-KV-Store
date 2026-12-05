@@ -20,7 +20,7 @@ struct KvClient::Impl {
   std::mutex mutex;
   std::vector<std::string> endpoints;  // guarded by mutex
   std::size_t initial_endpoints = 0;
-  std::string leader;                  // guarded by mutex; last endpoint that answered OK
+  std::string leader;  // guarded by mutex; last endpoint that answered OK
   std::map<std::string, std::shared_ptr<v1::KvService::Stub>> stubs;  // guarded by mutex
 
   std::shared_ptr<v1::KvService::Stub> Stub(const std::string& endpoint) {
@@ -110,7 +110,7 @@ struct KvClient::Impl {
           index = static_cast<std::size_t>(known - list.begin());
           redirected = true;
           ++consecutive_redirects;
-          // 2nd+ consecutive redirect or a target already tried: back off, else mutual redirects spin.
+          // 2nd+ redirect or an already tried target: back off, else mutual redirects spin.
           sleep_first = consecutive_redirects >= 2 ||
                         std::find(tried.begin(), tried.end(), hint) != tried.end();
         }

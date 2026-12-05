@@ -105,7 +105,8 @@ int main(int argc, char** argv) {
     if (args[i] == "--endpoints" && endpoints.empty() && SplitEndpoints(args[i + 1], endpoints)) {
       continue;
     }
-    if (args[i] == "--timeout-ms" && !timeout_set && Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
+    if (args[i] == "--timeout-ms" && !timeout_set &&
+        Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
       timeout_set = true;
       continue;
     }
