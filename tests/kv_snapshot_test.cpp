@@ -160,6 +160,72 @@ TEST(KvSnapshot, RestoreReplacesOldContents) {
   EXPECT_EQ(b.Get("new"), "1");
 }
 
+namespace {
+
+// ApproxBytes() is reached through this so the file compiles (and the tests fail) before it exists.
+template <typename Store>
+std::uint64_t ApproxBytesOf(const Store& store) {
+  if constexpr (requires { store.ApproxBytes(); }) {
+    return store.ApproxBytes();
+  } else {
+    ADD_FAILURE() << "KvStore::ApproxBytes() does not exist";
+    return 0;
+  }
+}
+
+}  // namespace
+
+TEST(KvSnapshot, SerializeThenRestoreRoundTripAtOneThousandEntries) {
+  KvStore a;
+  for (int i = 0; i < 1000; ++i) {
+    a.Put(std::to_string(i), "v" + std::to_string(i));
+  }
+  KvStore b;
+  ASSERT_NO_THROW(b.Restore(a.Serialize()));
+  EXPECT_EQ(b.Size(), 1000u);
+  EXPECT_EQ(b.Get("999"), "v999");
+}
+
+TEST(KvSnapshot, SerializeThrowsWhenTheStoreHoldsMoreThanTheRestoreEntryCap) {
+  KvStore store;
+  for (std::uint64_t i = 0; i <= kvstore::kMaxSnapshotEntries; ++i) {
+    store.Put(std::to_string(i), "");
+  }
+  ASSERT_EQ(store.Size(), kvstore::kMaxSnapshotEntries + 1);
+  EXPECT_THROW(store.Serialize(), std::runtime_error);  // Restore would reject what it returned
+}
+
+TEST(KvSnapshot, ApproxBytesTracksPutOverwriteDeleteAndRestore) {
+  KvStore store;
+  EXPECT_EQ(ApproxBytesOf(store), 0u);
+  store.Put("ab", "cde");
+  EXPECT_EQ(ApproxBytesOf(store), 5u);
+  store.Put("f", "");
+  EXPECT_EQ(ApproxBytesOf(store), 6u);
+  store.Put("ab", "z");  // overwrite replaces the old value's bytes
+  EXPECT_EQ(ApproxBytesOf(store), 4u);
+  EXPECT_FALSE(store.Delete("missing"));
+  EXPECT_EQ(ApproxBytesOf(store), 4u);
+  EXPECT_TRUE(store.Delete("ab"));
+  EXPECT_EQ(ApproxBytesOf(store), 1u);
+  KvStore other;
+  other.Put("kk", "vvvv");
+  store.Restore(other.Serialize());
+  EXPECT_EQ(ApproxBytesOf(store), 6u);
+  EXPECT_THROW(store.Restore("bad"), std::runtime_error);  // a rejected restore changes nothing
+  EXPECT_EQ(ApproxBytesOf(store), 6u);
+}
+
+TEST(KvSnapshot, SerializeThrowsWhenKeysAndValuesAlreadyExceedTheSnapshotByteCap) {
+  KvStore store;
+  const std::string value(std::size_t{1024} * 1024, 'v');
+  for (std::uint64_t i = 0; i <= kvstore::kMaxSnapshotBytes / value.size(); ++i) {
+    store.Put(std::to_string(i), value);
+  }
+  EXPECT_GT(ApproxBytesOf(store), kvstore::kMaxSnapshotBytes);
+  EXPECT_THROW(store.Serialize(), std::runtime_error);
+}
+
 class KvSnapshotMalformed : public ::testing::Test {
  protected:
   void SetUp() override {

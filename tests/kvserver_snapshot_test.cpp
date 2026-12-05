@@ -311,3 +311,38 @@ TEST_F(KvServerSnapshotTest, PutCoveredByInstalledSnapshotNeverReportsOkAndReads
   EXPECT_TRUE(lost.ok);
   EXPECT_FALSE(lost.found);
 }
+
+TEST_F(KvServerSnapshotTest, PutWaiterCoveredByInstalledSnapshotIsWokenAtOnceNotAtTimeout) {
+  Cluster cluster(3, dir_);
+  cluster.request_timeout = 8s;  // the old behaviour waits for all of it
+  cluster.raft = WithThreshold(kFast, 10);
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  int first = (leader + 1) % 3;
+  int second = (leader + 2) % 3;
+  ASSERT_TRUE(WaitFor([&] {
+    return cluster.Raft(first).LastLogIndex() >= cluster.Raft(leader).CommitIndex() &&
+           cluster.Raft(second).LastLogIndex() >= cluster.Raft(leader).CommitIndex();
+  }));
+  cluster.Stop(first);
+  cluster.Stop(second);  // no quorum: the Put is proposed but never commits
+  uint64_t term = cluster.Raft(leader).Term();
+  uint64_t pending = cluster.Raft(leader).LastLogIndex() + 1;
+  v1::Code code = v1::OK;
+  std::chrono::steady_clock::duration waited{};
+  {
+    std::jthread putter([&] {
+      auto started = std::chrono::steady_clock::now();
+      code = RawPut(cluster.Address(leader), "pending", "x");
+      waited = std::chrono::steady_clock::now() - started;
+    });
+    ASSERT_TRUE(WaitFor([&] { return cluster.Raft(leader).LastLogIndex() == pending; }));
+    kvstore::KvStore state;
+    state.Put("snap", "2");
+    ASSERT_TRUE(
+        InstallRaw(cluster.Address(leader), term + 1, first + 1, pending + 4, state.Serialize()));
+  }  // putter joined
+  EXPECT_EQ(code, v1::UNAVAILABLE);
+  EXPECT_LT(waited, 3s) << "the waiter's index is covered by the snapshot: last_applied must jump";
+}

@@ -9,9 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -434,6 +436,67 @@ TEST_F(RaftSnapshotTest, AlwaysThrowingTakeIsCalledAtMostOncePerThresholdEntries
   EXPECT_EQ(node->SnapshotIndex(), 0U);
   EXPECT_FALSE(fs::exists(SnapPath(state)));
   EXPECT_EQ(node->LastLogIndex(), 23U);
+}
+
+// approx_bytes is assigned through this so the file compiles (and the tests fail) before it exists.
+template <typename Hooks>
+void SetApproxBytes(Hooks& hooks, std::function<uint64_t()> approx_bytes) {
+  if constexpr (requires { hooks.approx_bytes; }) {
+    hooks.approx_bytes = std::move(approx_bytes);
+  } else {
+    ADD_FAILURE() << "SnapshotHooks::approx_bytes does not exist";
+  }
+}
+
+TEST_F(RaftSnapshotTest, ApproxBytesRaisesTheMinimumEntriesBetweenSnapshots) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  SnapshotHooks hooks = machine.Hooks();
+  SetApproxBytes(hooks, [] { return uint64_t{4096} * 50; });  // max(5, 50) applied entries
+  auto node = Open(state, machine, 5, std::move(hooks));
+  node->Start();
+  ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+  ProposeRange(*node, 1, 49);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 49; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_TRUE(machine.Taken().empty());
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  ProposeRange(*node, 50, 60);
+  EXPECT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 50 && machine.AppliedCount() == 60; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(machine.Taken(), (std::vector<uint64_t>{50}));
+}
+
+TEST_F(RaftSnapshotTest, ConsecutiveFailingSnapshotAttemptsLogOneStderrLine) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  std::atomic<int> calls{0};
+  SnapshotHooks hooks = machine.Hooks();
+  hooks.take = [&calls]() -> std::string {
+    ++calls;
+    throw std::runtime_error("take always fails");
+  };
+  std::ostringstream captured;
+  std::streambuf* original = std::cerr.rdbuf(captured.rdbuf());
+  {
+    auto node = Open(state, machine, 5, std::move(hooks));
+    node->Start();
+    EXPECT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+    ProposeRange(*node, 1, 10);  // attempts at 5 and at 10
+    EXPECT_TRUE(WaitFor([&] { return calls.load() == 2; }));
+    std::this_thread::sleep_for(100ms);
+    node->Stop();
+  }
+  std::cerr.rdbuf(original);
+  EXPECT_EQ(calls.load(), 2);
+  std::string text = captured.str();
+  int lines = 0;
+  for (std::size_t at = text.find("raft: snapshot failed"); at != std::string::npos;
+       at = text.find("raft: snapshot failed", at + 1)) {
+    EXPECT_TRUE(at == 0 || text[at - 1] == '\n') << "must start a line";
+    ++lines;
+  }
+  EXPECT_EQ(lines, 1) << text;
 }
 
 // ---------------------------------------------------------------------------------------------

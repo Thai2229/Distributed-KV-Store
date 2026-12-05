@@ -218,6 +218,56 @@ TEST(GrpcTransportTest, InstallSnapshotToHungPeerUsesAtLeastTwoSecondsAndNoMore)
   close(fd);
 }
 
+// Accepts InstallSnapshot and sleeps `delay` on a done=true chunk before replying.
+class SlowFinalChunkService : public v1::RaftService::Service {
+ public:
+  grpc::Status InstallSnapshot(grpc::ServerContext*, const v1::InstallSnapshotArgs* request,
+                               v1::InstallSnapshotReply* reply) override {
+    if (request->done()) {
+      std::this_thread::sleep_for(2500ms);
+    }
+    reply->set_term(request->term());
+    reply->set_success(true);
+    return grpc::Status::OK;
+  }
+};
+
+class SlowFinalChunkServer {
+ public:
+  SlowFinalChunkServer() {
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+  }
+  ~SlowFinalChunkServer() { server_->Shutdown(std::chrono::system_clock::now() + 100ms); }
+  SlowFinalChunkServer(const SlowFinalChunkServer&) = delete;
+  SlowFinalChunkServer& operator=(const SlowFinalChunkServer&) = delete;
+  int port = 0;
+
+ private:
+  SlowFinalChunkService service_;
+  std::unique_ptr<grpc::Server> server_;
+};
+
+TEST(GrpcTransportTest, InstallSnapshotFinalChunkOfALargeSnapshotGetsALongerDeadline) {
+  SlowFinalChunkServer server;
+  kvstore::GrpcTransport transport({{2, Addr(server.port)}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, "x", true, std::uint64_t{64} << 20, 0};
+  auto reply = transport.InstallSnapshot(2, args);
+  EXPECT_TRUE(reply.has_value()) << "a final chunk of a 64 MiB snapshot needs more than 2 s";
+  EXPECT_TRUE(reply.value_or(kvstore::InstallSnapshotReply{0, false}).success);
+}
+
+TEST(GrpcTransportTest, InstallSnapshotFinalChunkOfATinySnapshotKeepsTheTwoSecondDeadline) {
+  SlowFinalChunkServer server;
+  kvstore::GrpcTransport transport({{2, Addr(server.port)}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, "x", true, 1, 0};
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(transport.InstallSnapshot(2, args).has_value());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s + 400ms);
+}
+
 TEST_F(NodeTest, TransportInstallSnapshotRoundTripPreservesFields) {
   std::string data = OneKeySnapshot();
   uint32_t crc = kvstore::Crc32(data);
