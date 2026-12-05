@@ -188,8 +188,9 @@ TEST_F(KvServerSnapshotTest, FollowerCatchesUpViaInstallSnapshotAndServesAllKeys
 }
 
 TEST_F(KvServerSnapshotTest, FollowerCatchesUpWithSnapshotSpanningSeveralChunks) {
-  // About 20 MiB of state: the snapshot goes out in 20 chunks of at most 1 MiB.
-  CatchUpScenario(20, 180, std::size_t{100} * 1024, 40);
+  // About 3 MiB of state in many small entries (the byte-aware gate wants ~1 entry per 4 KiB of
+  // state): the snapshot goes out in 3 chunks of at most 1 MiB.
+  CatchUpScenario(300, 1200, std::size_t{2} * 1024, 40);
 }
 
 TEST_F(KvServerSnapshotTest, FullClusterRestartAfterCompactionRecoversAllKeys) {
