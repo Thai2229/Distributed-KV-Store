@@ -229,5 +229,37 @@ TEST(ShardMapParseTest, SpecLengthBound) {
   EXPECT_FALSE(ShardMap::Parse(spec_of_len(4097)).has_value());
 }
 
+// Calls the free function kvstore::ShardOfSlot(slot, count) once it exists; until then the test
+// fails at run time instead of breaking the build.
+template <class Slot>
+uint32_t FreeShardOfSlot(Slot slot, uint32_t count) {
+  if constexpr (requires { ShardOfSlot(slot, count); }) {
+    return ShardOfSlot(slot, count);
+  } else {
+    ADD_FAILURE() << "free function uint32_t ShardOfSlot(uint32_t slot, uint32_t count) missing";
+    return 0;
+  }
+}
+
+TEST(ShardOfSlotFreeFunctionTest, MatchesParsedMapForEveryCountAndSlot) {
+  for (uint32_t count = 1; count <= 64; ++count) {
+    ShardMap map = MustParse(SpecFor(static_cast<int>(count)));
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      ASSERT_EQ(FreeShardOfSlot(slot, count), map.ShardOfSlot(slot))
+          << "count " << count << " slot " << slot;
+    }
+  }
+}
+
+TEST(ShardOfSlotFreeFunctionTest, ThrowsOutOfRangeOnBadArguments) {
+  EXPECT_THROW(FreeShardOfSlot(kSlots, 3), std::out_of_range);
+  EXPECT_THROW(FreeShardOfSlot(UINT32_MAX, 3), std::out_of_range);
+  EXPECT_THROW(FreeShardOfSlot(uint32_t{0}, 0), std::out_of_range);
+  EXPECT_THROW(FreeShardOfSlot(uint32_t{0}, 65), std::out_of_range);
+  EXPECT_THROW(FreeShardOfSlot(uint32_t{0}, UINT32_MAX), std::out_of_range);
+  EXPECT_EQ(FreeShardOfSlot(kSlots - 1, 64), 63U);
+  EXPECT_EQ(FreeShardOfSlot(uint32_t{0}, 64), 0U);
+}
+
 }  // namespace
 }  // namespace kvstore

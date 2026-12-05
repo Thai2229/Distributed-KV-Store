@@ -1,6 +1,9 @@
 #pragma once
 
+#include <gtest/gtest.h>
+
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -15,6 +18,23 @@ inline constexpr kvstore::RaftConfig kFast{
     std::chrono::milliseconds(300), std::chrono::milliseconds(600), std::chrono::milliseconds(50)};
 
 inline std::string Addr(int port) { return "127.0.0.1:" + std::to_string(port); }
+
+// Sets ServerConfig::shard_id/shard_count when they exist; otherwise fails the test at run time,
+// so sharding tests compile (and fail clearly) before the fields are implemented.
+template <class Config>
+void SetShard(Config& config, uint32_t id, uint32_t count) {
+  if constexpr (requires {
+                  config.shard_id;
+                  config.shard_count;
+                }) {
+    config.shard_id = id;
+    config.shard_count = count;
+  } else {
+    if (id != 0 || count != 1) {
+      ADD_FAILURE() << "ServerConfig has no shard_id/shard_count yet";
+    }
+  }
+}
 
 // n KvServers in one process on fixed loopback ports, so a node can be restarted in place.
 class Cluster {
@@ -35,12 +55,15 @@ class Cluster {
     kvstore::ServerConfig config{i + 1, Address(i), peers, dir_ / std::to_string(i)};
     config.raft = raft;
     config.request_timeout = request_timeout;
+    SetShard(config, shard_id, shard_count);
     auto& server = servers_.at(static_cast<std::size_t>(i));
     server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
   }
   std::chrono::milliseconds request_timeout{3000};
   kvstore::RaftConfig raft = kFast;  // used by the next Start()
+  uint32_t shard_id = 0;             // used by the next Start()
+  uint32_t shard_count = 1;
   void StartAll() {
     for (int i = 0; i < static_cast<int>(ports_.size()); ++i) {
       Start(i);
