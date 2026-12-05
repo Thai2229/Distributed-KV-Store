@@ -4,9 +4,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,16 +28,33 @@ struct RequestVoteReply {
   bool granted;
 };
 
-// Heartbeat only; the log replication PR adds entries.
+struct LogEntry {
+  uint64_t term;
+  std::string command;
+};
+
+// Heartbeat when entries is empty.
 struct AppendEntriesArgs {
   uint64_t term;
   int leader_id;
+  uint64_t prev_log_index = 0;
+  uint64_t prev_log_term = 0;
+  std::vector<LogEntry> entries = {};
+  uint64_t leader_commit = 0;
 };
 
+// conflict_index: on failure, where the leader should retry from; on success, the follower's last
+// log index after the append.
 struct AppendEntriesReply {
   uint64_t term;
   bool success;
+  uint64_t conflict_index = 0;
 };
+
+// Called in order, exactly once per committed index, from an applier thread and never while the
+// node mutex is held. After a restart, applying starts again from index 1.
+// Runs on the applier thread: must not throw or call Stop() on the same node.
+using ApplyFn = std::function<void(uint64_t index, const std::string& command)>;
 
 // nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer
 // otherwise stalls heartbeats and Stop().
@@ -55,13 +74,13 @@ struct RaftConfig {
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 
-// Leader election. current_term and voted_for are persisted through Wal at state_path (last record
-// wins on replay) before any reply that depends on them. The internal mutex is never held while
-// calling the Transport.
+// Leader election and log replication. current_term and voted_for are persisted through Wal at
+// state_path (last record wins on replay) before any reply that depends on them. The internal mutex
+// is never held while calling the Transport.
 class RaftNode {
  public:
-  RaftNode(int id, std::vector<int> peers, Transport& transport, std::filesystem::path state_path,
-           RaftConfig config = {});
+  RaftNode(int id, std::vector<int> peers, Transport& transport,
+           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {});
   ~RaftNode();  // calls Stop()
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
@@ -77,10 +96,23 @@ class RaftNode {
   uint64_t Term() const;
   std::optional<int> LeaderId() const;
 
+  // Leader only: appends to the log (persisted before returning) and returns the entry's index.
+  // A non-leader returns nullopt.
+  std::optional<uint64_t> Propose(std::string command);
+  // The log is 1-indexed. EntryAt returns nullopt outside [1, LastLogIndex()].
+  uint64_t LastLogIndex() const;
+  uint64_t CommitIndex() const;
+  std::optional<LogEntry> EntryAt(uint64_t index) const;
+
  private:
   void Run();
   void Elect(std::unique_lock<std::mutex>& lock);
   void Heartbeat(std::unique_lock<std::mutex>& lock);
+  void ApplyLoop();
+  // Persist, then change the in-memory log. Caller holds mutex_.
+  void AppendEntry(LogEntry entry);
+  void TruncateLog(uint64_t keep);
+  uint64_t LastLogTerm() const;
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
@@ -90,15 +122,26 @@ class RaftNode {
   Transport& transport_;
   RaftConfig config_;
   Wal wal_;
+  Wal log_wal_;  // tagged entry/truncate records, next to state_path
+  ApplyFn apply_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
+  std::condition_variable apply_cv_;
   std::thread ticker_;
+  std::thread applier_;
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
   Role role_ = Role::kFollower;
   uint64_t current_term_ = 0;
   int voted_for_ = -1;
   int leader_id_ = -1;
+  std::vector<LogEntry> log_;  // log_[i] is index i + 1
+  uint64_t commit_index_ = 0;
+  uint64_t last_applied_ = 0;
+  std::vector<uint64_t> next_index_;   // per peers_ position
+  std::vector<uint64_t> match_index_;  // per peers_ position
+  std::chrono::steady_clock::time_point next_beat_;
+  bool kick_ = false;
   bool stop_ = false;
 };
 
