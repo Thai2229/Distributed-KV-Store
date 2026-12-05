@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <stdexcept>
 #include <string>
@@ -25,6 +26,7 @@ std::string EntryRecord(const LogEntry& entry) {
   return record;
 }
 constexpr std::size_t kMaxBatch = 64;
+constexpr uint64_t kMaxSnapshotIndex = uint64_t{1} << 62;
 }  // namespace
 
 RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
@@ -109,6 +111,9 @@ void RaftNode::Start() {
     return;
   }
   stop_ = false;
+  senders_.resize(peers_.size());
+  sending_.assign(peers_.size(), false);
+  snap_retry_.assign(peers_.size(), std::chrono::steady_clock::time_point{});
   ResetDeadline();
   ticker_ = std::thread([this] { Run(); });
   applier_ = std::thread([this] { ApplyLoop(); });
@@ -117,21 +122,34 @@ void RaftNode::Start() {
 void RaftNode::Stop() {
   std::thread ticker;
   std::thread applier;
+  std::vector<std::thread> senders;
   {
     std::lock_guard lock(mutex_);
     stop_ = true;
     ticker = std::move(ticker_);
     applier = std::move(applier_);
+    senders = std::move(senders_);
+    senders_.clear();
   }
   cv_.notify_all();
   apply_cv_.notify_all();
   read_cv_.notify_all();
+  install_cv_.notify_all();
   if (ticker.joinable()) {
     ticker.join();
   }
   if (applier.joinable()) {
     applier.join();
   }
+  for (std::thread& sender : senders) {
+    if (sender.joinable()) {
+      sender.join();
+    }
+  }
+  std::lock_guard lock(mutex_);
+  ClearIncoming();
+  pending_install_.reset();
+  install_active_ = false;
 }
 
 RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
@@ -245,9 +263,61 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   return {current_term_, true, LastIndex()};
 }
 
-InstallSnapshotReply RaftNode::HandleInstallSnapshot(const InstallSnapshotArgs& /*args*/) {
-  std::lock_guard lock(mutex_);
-  return {current_term_, false};
+InstallSnapshotReply RaftNode::HandleInstallSnapshot(const InstallSnapshotArgs& args) {
+  std::unique_lock lock(mutex_);
+  if (stop_ || args.term < current_term_) {
+    return {current_term_, false};
+  }
+  // Checks that need no log: reject forged messages before adopting any state.
+  if (args.last_included_index < 1 || args.last_included_index > kMaxSnapshotIndex ||
+      args.last_included_term < 1 || args.last_included_term > args.term ||
+      args.data.size() > kMaxBatchBytes || args.offset > kMaxSnapshotBytes ||
+      args.data.size() > kMaxSnapshotBytes - args.offset) {
+    return {current_term_, false};
+  }
+  if (args.term > current_term_) {
+    SetTermAndVote(args.term, -1);  // also drops a partial transfer of an older term
+  }
+  role_ = Role::kFollower;
+  leader_id_ = args.leader_id;
+  last_leader_contact_ = std::chrono::steady_clock::now();
+  ResetDeadline();
+  read_cv_.notify_all();
+  uint64_t index = args.last_included_index;
+  if (index <= commit_index_) {  // this prefix is already committed here
+    ClearIncoming();
+    return {current_term_, true};
+  }
+  // One install at a time keeps memory to one incoming buffer plus the one being installed.
+  if (!hooks_.restore || install_active_) {
+    return {current_term_, false};
+  }
+  if (args.offset == 0) {
+    ClearIncoming();
+    incoming_active_ = true;
+    incoming_index_ = index;
+    incoming_last_term_ = args.last_included_term;
+  } else if (!incoming_active_ || incoming_index_ != index ||
+             incoming_last_term_ != args.last_included_term ||
+             args.offset != incoming_buf_.size()) {
+    return {current_term_, false};  // the leader restarts from offset 0
+  }
+  incoming_buf_.append(args.data);
+  if (!args.done) {
+    return {current_term_, true};
+  }
+  if (incoming_buf_.empty() || !applier_.joinable()) {
+    ClearIncoming();
+    return {current_term_, false};
+  }
+  // The applier owns the state machine: hand it the snapshot and wait for the outcome.
+  pending_install_ = PendingInstall{index, args.last_included_term, std::move(incoming_buf_)};
+  ClearIncoming();
+  install_active_ = true;
+  apply_cv_.notify_one();
+  uint64_t term = current_term_;
+  install_cv_.wait(lock, [&] { return stop_ || current_term_ != term || !install_active_; });
+  return {current_term_, commit_index_ >= index};
 }
 
 std::optional<uint64_t> RaftNode::Propose(std::string command) {
@@ -356,10 +426,15 @@ void RaftNode::ApplyLoop() {
   std::unique_lock lock(mutex_);
   while (true) {
     apply_cv_.wait(lock, [this] {
-      return stop_ || (last_applied_ < commit_index_ && commit_index_ <= LastIndex());
+      return stop_ || pending_install_.has_value() ||
+             (last_applied_ < commit_index_ && commit_index_ <= LastIndex());
     });
     if (stop_) {
       return;
+    }
+    if (pending_install_.has_value()) {
+      InstallPending(lock);
+      continue;
     }
     uint64_t index = last_applied_ + 1;
     std::string command = log_[index - snapshot_index_ - 1].command;
@@ -398,6 +473,44 @@ void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   log_wal_.Rewrite(LogRecords());
 }
 
+// A throw from restore, the snapshot write or the log rewrite is fail-stop, like apply_.
+void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
+  if (!pending_install_.has_value()) {
+    return;
+  }
+  PendingInstall install = std::move(*pending_install_);
+  pending_install_.reset();
+  if (install.index > commit_index_) {
+    lock.unlock();
+    // The applier is the only caller of restore and apply_, so nothing applies meanwhile.
+    hooks_.restore(install.data);
+    WriteSnapshotFile(snap_path_, install.index, install.term, install.data);  // before the log
+    lock.lock();
+    if (!stop_) {
+      // Keep the tail after index only if our entry there matches (paper section 7, step 6).
+      if (install.index <= LastIndex() && TermAt(install.index) == install.term) {
+        log_.erase(log_.begin(),
+                   log_.begin() + static_cast<std::ptrdiff_t>(install.index - snapshot_index_));
+      } else {
+        log_.clear();
+      }
+      snapshot_index_ = install.index;
+      snapshot_term_ = install.term;
+      log_wal_.Rewrite(LogRecords());
+      last_applied_ = install.index;
+      commit_index_ = std::max(commit_index_, install.index);
+      read_cv_.notify_all();
+    }
+  }
+  install_active_ = false;
+  install_cv_.notify_all();
+}
+
+void RaftNode::ClearIncoming() {
+  incoming_active_ = false;
+  std::string().swap(incoming_buf_);
+}
+
 Role RaftNode::GetRole() const {
   std::lock_guard lock(mutex_);
   return role_;
@@ -426,6 +539,10 @@ void RaftNode::SetTermAndVote(uint64_t term, int voted_for) {
   std::memcpy(record.data(), &term, sizeof(term));
   std::memcpy(record.data() + sizeof(term), &vote, sizeof(vote));
   wal_.Append(record);
+  if (term != current_term_) {
+    ClearIncoming();
+    install_cv_.notify_all();
+  }
   current_term_ = term;
   voted_for_ = voted_for;
 }
@@ -561,9 +678,14 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   last_round_start_ = std::chrono::steady_clock::now();
   std::vector<AppendEntriesArgs> sent;
   sent.reserve(peers_.size());
+  std::vector<bool> skipped = sending_;  // a running transfer stands in for the heartbeat
   for (std::size_t i = 0; i < peers_.size(); ++i) {
-    if (next_index_[i] <= snapshot_index_) {  // step 3 sends an InstallSnapshot here
-      // Meanwhile: an empty heartbeat anchored at the snapshot keeps the peer acking.
+    if (skipped[i]) {
+      sent.push_back({term, id_});
+      continue;
+    }
+    if (next_index_[i] <= snapshot_index_) {
+      // An empty heartbeat anchored at the snapshot; its rejection starts an InstallSnapshot.
       sent.push_back({term, id_, snapshot_index_, snapshot_term_, {}, commit_index_});
       continue;
     }
@@ -588,6 +710,9 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   std::vector<std::future<std::optional<AppendEntriesReply>>> futures;
   futures.resize(peers_.size());
   for (std::size_t i = 0; i < peers_.size(); ++i) {
+    if (skipped[i]) {
+      continue;
+    }
     futures[i] = std::async(std::launch::async, [this, i, &sent] {
       return transport_.AppendEntries(peers_[i], sent[i]);
     });
@@ -625,6 +750,9 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
       next_index_[i] = match_index_[i] + 1;
     } else if (reply.has_value()) {
       next_index_[i] = std::clamp<uint64_t>(reply->conflict_index, 1, LastIndex() + 1);
+      if (next_index_[i] <= snapshot_index_) {
+        StartSnapshotSender(i, term);
+      }
     }
   }
   if (acks * 2 > peers_.size() + 1) {
@@ -645,6 +773,65 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
       break;
     }
   }
+}
+
+void RaftNode::StartSnapshotSender(std::size_t peer, uint64_t term) {
+  if (stop_ || snapshot_index_ == 0 || sending_[peer] ||
+      std::chrono::steady_clock::now() < snap_retry_[peer]) {
+    return;
+  }
+  if (senders_[peer].joinable()) {
+    senders_[peer].join();  // finished: it cleared sending_ under mutex_ as its last locked step
+  }
+  sending_[peer] = true;
+  senders_[peer] = std::thread([this, peer, term] { SendSnapshot(peer, term); });
+}
+
+// Reads the snapshot once and sends it chunk by chunk; any failure ends the transfer and the
+// heartbeat starts a new one after a backoff.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (peer position, term)
+void RaftNode::SendSnapshot(std::size_t peer, uint64_t term) {
+  std::optional<SnapshotFile> snap;
+  try {
+    snap = ReadSnapshotFile(snap_path_);
+  } catch (const std::exception&) {
+    snap.reset();  // unreadable: skipped until the backoff ends
+  }
+  std::size_t chunk = std::clamp<std::size_t>(config_.snapshot_chunk_bytes, 1, kMaxBatchBytes);
+  std::size_t offset = 0;
+  while (snap.has_value() && snap->last_index > 0 && !snap->data.empty()) {
+    std::size_t size = std::min(chunk, snap->data.size() - offset);
+    bool done = offset + size == snap->data.size();
+    InstallSnapshotArgs args{
+        term, id_, snap->last_index, snap->last_term, offset, snap->data.substr(offset, size),
+        done};
+    auto reply = transport_.InstallSnapshot(peers_[peer], args);
+    std::lock_guard lock(mutex_);
+    if (stop_ || current_term_ != term || role_ != Role::kLeader || !reply.has_value()) {
+      break;
+    }
+    if (reply->term > current_term_) {
+      SetTermAndVote(reply->term, -1);
+      role_ = Role::kFollower;
+      leader_id_ = -1;
+      ResetDeadline();
+      read_cv_.notify_all();
+      break;
+    }
+    if (!reply->success) {
+      break;
+    }
+    if (done) {
+      match_index_[peer] = std::max(match_index_[peer], snap->last_index);
+      next_index_[peer] =
+          std::min(std::max(next_index_[peer], snap->last_index + 1), LastIndex() + 1);
+      break;
+    }
+    offset += size;
+  }
+  std::lock_guard lock(mutex_);
+  sending_[peer] = false;
+  snap_retry_[peer] = std::chrono::steady_clock::now() + config_.heartbeat_interval;
 }
 
 }  // namespace kvstore

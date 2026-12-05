@@ -171,6 +171,19 @@ class RaftNode {
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
+  // Applier thread only: installs pending_install_ (restore, durable snapshot file, then log
+  // rewrite). Unlocks mutex_ around the hooks and file write.
+  void InstallPending(std::unique_lock<std::mutex>& lock);
+  void ClearIncoming();  // frees the partial incoming snapshot; caller holds mutex_
+  // Caller holds mutex_. Starts the peer's sender thread unless one runs or the backoff is active.
+  void StartSnapshotSender(std::size_t peer, uint64_t term);
+  void SendSnapshot(std::size_t peer, uint64_t term);  // sender thread body
+
+  struct PendingInstall {
+    uint64_t index;
+    uint64_t term;
+    std::string data;
+  };
 
   int id_;
   std::vector<int> peers_;
@@ -184,9 +197,13 @@ class RaftNode {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable apply_cv_;
-  std::condition_variable read_cv_;  // ReadIndex waiters
+  std::condition_variable read_cv_;     // ReadIndex waiters
+  std::condition_variable install_cv_;  // HandleInstallSnapshot waiting for the applier
   std::thread ticker_;
   std::thread applier_;
+  std::vector<std::thread> senders_;  // per peers_ position: InstallSnapshot transfers
+  std::vector<bool> sending_;         // per peers_ position: a transfer is running
+  std::vector<std::chrono::steady_clock::time_point> snap_retry_;  // earliest next transfer
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
   std::optional<std::chrono::steady_clock::time_point> last_leader_contact_;
@@ -197,6 +214,12 @@ class RaftNode {
   std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
   uint64_t snapshot_index_ = 0;  // 0 = no snapshot
   uint64_t snapshot_term_ = 0;
+  bool incoming_active_ = false;  // one partial snapshot from the current leader
+  uint64_t incoming_index_ = 0;
+  uint64_t incoming_last_term_ = 0;
+  std::string incoming_buf_;
+  std::optional<PendingInstall> pending_install_;  // handed to the applier
+  bool install_active_ = false;                    // pending or being installed
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
   uint64_t round_ = 0;                 // heartbeat rounds started

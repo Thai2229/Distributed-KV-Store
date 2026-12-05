@@ -1055,7 +1055,8 @@ TEST_F(RaftInstallTest, CaughtUpFollowerCountsInTheQuorumForCommitAndReadIndex) 
   ASSERT_TRUE(cluster.LagNodeOne(40));
   cluster.Net().Heal(1);
   cluster.ProposeRange(41, 41);
-  ASSERT_TRUE(WaitFor([&] { return cluster.M(1).Count() == 41; }, 5s));
+  ASSERT_TRUE(
+      WaitFor([&] { return cluster.M(1).Count() == 41 && cluster.M(2).Count() == 41; }, 5s));
   cluster.Net().Isolate(2);
   cluster.ProposeRange(42, 43);
   EXPECT_TRUE(WaitFor([&] { return cluster.N(0).CommitIndex() == 43; }, 5s));
