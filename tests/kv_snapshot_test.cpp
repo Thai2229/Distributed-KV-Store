@@ -133,14 +133,15 @@ TEST(KvSnapshot, SerializeIsDeterministicAcrossInsertionOrder) {
   KvStore a;
   KvStore b;
   std::vector<std::string> keys;
+  keys.reserve(200);
   for (int i = 0; i < 200; ++i) {
     keys.push_back("k" + std::to_string(i));
   }
   for (const auto& k : keys) {
     a.Put(k, "v" + k);
   }
-  for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
-    b.Put(*it, "v" + *it);
+  for (const auto& k : std::vector<std::string>(keys.rbegin(), keys.rend())) {
+    b.Put(k, "v" + k);
   }
   EXPECT_EQ(a.Serialize(), b.Serialize());
   EXPECT_EQ(a.Serialize(), a.Serialize());
@@ -251,6 +252,7 @@ TEST(KvSnapshot, ConcurrentSerializeWhileWritingIsSelfConsistent) {
   KvStore store;
   std::atomic<bool> stop{false};
   std::vector<std::thread> writers;
+  writers.reserve(4);
   for (int t = 0; t < 4; ++t) {
     writers.emplace_back([&store, &stop, t] {
       for (int i = 0; !stop.load(); i = (i + 1) % 500) {
@@ -263,6 +265,7 @@ TEST(KvSnapshot, ConcurrentSerializeWhileWritingIsSelfConsistent) {
     });
   }
   std::vector<std::string> snapshots;
+  snapshots.reserve(50);
   for (int i = 0; i < 50; ++i) {
     std::string snap;
     ASSERT_NO_THROW(snap = store.Serialize());
@@ -277,6 +280,7 @@ TEST(KvSnapshot, ConcurrentSerializeWhileWritingIsSelfConsistent) {
     ASSERT_NO_THROW(r.Restore(snap));
     // Every restored value must equal "v" + key (writers only ever write that).
     std::vector<std::string> keys;
+    keys.reserve(2000);
     for (int t = 0; t < 4; ++t) {
       for (int i = 0; i < 500; ++i) {
         keys.push_back("t" + std::to_string(t) + "k" + std::to_string(i));
@@ -329,7 +333,7 @@ constexpr std::size_t kSnapHeader = 4 + 4 + 8 + 8 + 8 + 4;
 
 std::string ReadAll(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(f), {});
+  return {std::istreambuf_iterator<char>(f), {}};
 }
 
 void WriteAll(const fs::path& p, const std::string& s) {
@@ -361,9 +365,9 @@ TEST_F(SnapshotFileTest, WriteReadRoundTrip) {
   kvstore::WriteSnapshotFile(path, 42, 7, data);
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->last_index, 42u);
-  EXPECT_EQ(snap->last_term, 7u);
-  EXPECT_EQ(snap->data, data);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).last_index, 42u);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).last_term, 7u);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, data);
   EXPECT_FALSE(fs::exists(tmp));
 }
 
@@ -371,7 +375,7 @@ TEST_F(SnapshotFileTest, EmptyDataRoundTrip) {
   kvstore::WriteSnapshotFile(path, 0, 0, "");
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "");
 }
 
 TEST_F(SnapshotFileTest, LayoutMatchesSpec) {
@@ -395,7 +399,7 @@ TEST_F(SnapshotFileTest, LargeStoreSnapshotRoundTrip) {
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
   KvStore r;
-  r.Restore(snap->data);
+  r.Restore(snap.value_or(kvstore::SnapshotFile{}).data);
   EXPECT_EQ(r.Get("k"), std::string(kvstore::kMaxValueBytes, 'z'));
 }
 
@@ -473,8 +477,8 @@ TEST_F(SnapshotFileTest, LeftoverTmpIsIgnoredAndOldSnapshotStaysValid) {
   WriteAll(tmp, "half written new snapshot");
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "old");
-  EXPECT_EQ(snap->last_index, 1u);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "old");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).last_index, 1u);
 }
 
 TEST_F(SnapshotFileTest, LeftoverTmpIsOverwrittenByNextWrite) {
@@ -482,7 +486,7 @@ TEST_F(SnapshotFileTest, LeftoverTmpIsOverwrittenByNextWrite) {
   kvstore::WriteSnapshotFile(path, 3, 2, "new");
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "new");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "new");
   EXPECT_EQ(ReadAll(path).size(), kSnapHeader + 3);
   EXPECT_FALSE(fs::exists(tmp));
 }
@@ -492,8 +496,8 @@ TEST_F(SnapshotFileTest, SecondWriteReplacesFirst) {
   kvstore::WriteSnapshotFile(path, 2, 1, "second");
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->last_index, 2u);
-  EXPECT_EQ(snap->data, "second");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).last_index, 2u);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "second");
   EXPECT_FALSE(fs::exists(tmp));
 }
 
@@ -513,7 +517,7 @@ TEST_F(SnapshotFileTest, SymlinkAtTmpIsNotFollowed) {
   EXPECT_FALSE(fs::is_symlink(tmp));
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "x");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "x");
 }
 
 TEST_F(SnapshotFileTest, SymlinkAtPathIsNotFollowedOnRead) {
@@ -532,7 +536,7 @@ TEST_F(SnapshotFileTest, WriteOverSymlinkAtPathReplacesLinkNotTarget) {
   EXPECT_FALSE(fs::is_symlink(path));
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "x");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "x");
 }
 
 TEST_F(SnapshotFileTest, WriteToMissingDirectoryThrows) {
@@ -547,8 +551,8 @@ TEST_F(SnapshotFileTest, HardlinkAtTmpDoesNotModifyVictim) {
   EXPECT_EQ(ReadAll(victim), "precious content");
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->last_index, 9u);
-  EXPECT_EQ(snap->data, "fresh");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).last_index, 9u);
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "fresh");
 }
 
 TEST_F(SnapshotFileTest, StaleTmpWithLooseModeDoesNotLeakIntoFinalMode) {
@@ -571,7 +575,7 @@ TEST_F(SnapshotFileTest, OversizedDataThrowsBeforeTouchingAnyFile) {
   EXPECT_EQ(ReadAll(path), before);
   auto snap = kvstore::ReadSnapshotFile(path);
   ASSERT_TRUE(snap.has_value());
-  EXPECT_EQ(snap->data, "old");
+  EXPECT_EQ(snap.value_or(kvstore::SnapshotFile{}).data, "old");
 }
 
 TEST_F(SnapshotFileTest, OversizedDataLeavesMissingPathMissing) {
@@ -606,6 +610,7 @@ TEST_F(SnapshotFileTest, ReadingFifoThrowsPromptlyInsteadOfHanging) {
     } catch (const std::runtime_error&) {
       threw = true;
     } catch (...) {
+      threw = false;
     }
     done.set_value(threw);
   });
