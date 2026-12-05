@@ -4,12 +4,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -70,6 +73,40 @@ int CountWrong(kvstore::KvClient& client, int first, int last, std::size_t bytes
     }
   }
   return wrong;
+}
+
+// Blocks the snapshot serializer of a KvServer until released.
+struct ServerGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool open = false;
+  std::atomic<int> entered{0};
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      open = true;
+    }
+    cv.notify_all();
+  }
+  void Wait() {
+    ++entered;
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait_for(lock, 30s, [this] { return open; });
+  }
+  ~ServerGate() { Release(); }
+};
+
+// Seam: ServerConfig::snapshot_test_gate is called on the snapshot thread inside the serializer of
+// the captured copy, before it serializes. False, with a failure message, until it exists.
+template <class Config>
+bool SetSnapshotGate(Config& config, ServerGate& gate) {
+  if constexpr (requires { config.snapshot_test_gate; }) {
+    config.snapshot_test_gate = [&gate] { gate.Wait(); };
+    return true;
+  } else {
+    ADD_FAILURE() << "ServerConfig::snapshot_test_gate does not exist yet";
+    return false;
+  }
 }
 
 class KvServerSnapshotTest : public ::testing::Test {
@@ -227,6 +264,32 @@ TEST_F(KvServerSnapshotTest, SingleNodeCompactsAndRestartsFromItsSnapshot) {
   EXPECT_GE(server.Raft().SnapshotIndex(), 10U);
   kvstore::KvClient client({Addr(server.Port())}, 3s, 30s);
   EXPECT_EQ(CountWrong(client, 0, 12, 16), 0);
+}
+
+TEST_F(KvServerSnapshotTest, PutsAndGetsSucceedWithinTimeoutWhileASnapshotSerializerIsBlocked) {
+  ServerGate gate;
+  kvstore::ServerConfig config = SingleConfig(5);
+  config.request_timeout = 2s;
+  ASSERT_TRUE(SetSnapshotGate(config, gate));
+  kvstore::KvServer server(config);
+  server.Start();
+  kvstore::KvClient client({Addr(server.Port())}, 3s, 30s);
+  ASSERT_TRUE(PutRange(client, 0, 5, 16));
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "snapshot never started";
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 5; i < 60; ++i) {
+    auto at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(PutRange(client, i, i + 1, 16));
+    EXPECT_LT(std::chrono::steady_clock::now() - at, config.request_timeout) << i;
+  }
+  EXPECT_EQ(CountWrong(client, 0, 60, 16), 0);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 20s);
+  EXPECT_EQ(server.Raft().SnapshotIndex(), 0U);  // still in flight
+  EXPECT_EQ(gate.entered.load(), 1);
+  gate.Release();
+  EXPECT_TRUE(WaitFor([&] { return server.Raft().SnapshotIndex() >= 5; }));
+  EXPECT_TRUE(fs::exists(SnapFile()));
+  EXPECT_EQ(CountWrong(client, 0, 60, 16), 0);
 }
 
 TEST_F(KvServerSnapshotTest, ThresholdZeroNeverWritesASnapshot) {

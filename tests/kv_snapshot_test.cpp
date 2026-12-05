@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <map>
@@ -685,4 +686,102 @@ TEST_F(SnapshotFileTest, ReadingFifoThrowsPromptlyInsteadOfHanging) {
 TEST_F(SnapshotFileTest, ReadingDirectoryOrDeviceThrows) {
   EXPECT_THROW(kvstore::ReadSnapshotFile(dir), std::runtime_error);
   EXPECT_THROW(kvstore::ReadSnapshotFile("/dev/null"), std::runtime_error);
+}
+
+// ---- KvStore::Capture: a point-in-time copy whose serializer runs later, off the caller's thread
+
+namespace {
+
+// The serializer for a point-in-time copy of `store`; empty (with a failure message) until
+// KvStore::Capture exists.
+template <class Store>
+std::function<std::string()> CaptureOf(Store& store) {
+  if constexpr (requires { store.Capture(); }) {
+    return store.Capture();
+  } else {
+    ADD_FAILURE() << "KvStore::Capture() does not exist yet";
+    return {};
+  }
+}
+
+}  // namespace
+
+TEST(KvCapture, SerializerOutputIsTheStateAtCaptureTimeDespiteLaterWrites) {
+  KvStore store;
+  for (int i = 0; i < 100; ++i) {
+    store.Put("k" + std::to_string(i), "v" + std::to_string(i));
+  }
+  std::string before = store.Serialize();
+  auto serialize = CaptureOf(store);
+  ASSERT_TRUE(static_cast<bool>(serialize));
+  store.Put("k0", "changed");
+  store.Put("new", "x");
+  EXPECT_TRUE(store.Delete("k1"));
+  std::string captured = serialize();
+  EXPECT_EQ(captured, before);
+  EXPECT_EQ(serialize(), before);  // repeatable
+  KvStore restored;
+  restored.Put("stale", "y");
+  restored.Restore(captured);
+  EXPECT_EQ(restored.Size(), 100U);
+  EXPECT_EQ(restored.Get("k0").value_or(""), "v0");
+  EXPECT_EQ(restored.Get("k1").value_or(""), "v1");
+  EXPECT_FALSE(restored.Get("new").has_value());
+  EXPECT_EQ(restored.Serialize(), before);
+}
+
+TEST(KvCapture, EmptyStoreCaptureIsTheEmptySnapshot) {
+  KvStore store;
+  auto serialize = CaptureOf(store);
+  ASSERT_TRUE(static_cast<bool>(serialize));
+  store.Put("late", "x");
+  EXPECT_EQ(serialize(), U64(0));
+}
+
+TEST(KvCapture, CaptureWhilePutsRunIsAConsistentPrefixOfTheWrites) {
+  KvStore store;
+  std::atomic<bool> stop{false};
+  std::atomic<int> written{0};
+  std::thread writer([&] {
+    for (int i = 0; !stop.load(); ++i) {
+      store.Put("key" + std::to_string(i), "value" + std::to_string(i));
+      written = i + 1;
+    }
+  });
+  while (written.load() < 200) {
+    std::this_thread::yield();
+  }
+  auto serialize = CaptureOf(store);
+  while (written.load() < 2000) {
+    std::this_thread::yield();
+  }
+  stop = true;
+  writer.join();
+  ASSERT_TRUE(static_cast<bool>(serialize));
+  std::string first = serialize();
+  EXPECT_EQ(serialize(), first);
+  KvStore restored;
+  restored.Restore(first);
+  std::size_t size = restored.Size();
+  EXPECT_GE(size, 200U);
+  EXPECT_LT(size, 2000U) << "the copy kept growing with the live store";
+  for (std::size_t i = 0; i < size; ++i) {
+    EXPECT_EQ(restored.Get("key" + std::to_string(i)).value_or(""), "value" + std::to_string(i));
+  }
+  EXPECT_FALSE(restored.Get("key" + std::to_string(size)).has_value());
+}
+
+TEST(KvCapture, LargeStoreCaptureRoundTripsAfterTheStoreIsCleared) {
+  KvStore store;
+  for (int i = 0; i < 100000; ++i) {
+    store.Put("key" + std::to_string(i), std::string(64, static_cast<char>('a' + (i % 26))));
+  }
+  std::string before = store.Serialize();
+  auto serialize = CaptureOf(store);
+  ASSERT_TRUE(static_cast<bool>(serialize));
+  for (int i = 0; i < 100000; ++i) {
+    store.Delete("key" + std::to_string(i));
+  }
+  EXPECT_EQ(store.Size(), 0U);
+  EXPECT_EQ(serialize(), before);
 }
