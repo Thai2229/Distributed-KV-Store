@@ -25,6 +25,7 @@ struct RequestVoteArgs {
   int candidate_id;
   uint64_t last_log_index;
   uint64_t last_log_term;
+  bool pre_vote{false};
 };
 
 struct RequestVoteReply {
@@ -123,6 +124,7 @@ class RaftNode {
 
  private:
   void Run();
+  bool PreVote(std::unique_lock<std::mutex>& lock);
   void Elect(std::unique_lock<std::mutex>& lock);
   void Heartbeat(std::unique_lock<std::mutex>& lock);
   void ApplyLoop();
@@ -149,6 +151,7 @@ class RaftNode {
   std::thread applier_;
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
+  std::optional<std::chrono::steady_clock::time_point> last_leader_contact_;
   Role role_ = Role::kFollower;
   uint64_t current_term_ = 0;
   int voted_for_ = -1;

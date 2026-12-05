@@ -83,6 +83,17 @@ void RaftNode::Stop() {
 
 RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
   std::lock_guard lock(mutex_);
+  uint64_t last_log_term = LastLogTerm();
+  uint64_t last_log_index = log_.size();
+  bool up_to_date = args.last_log_term > last_log_term ||
+                    (args.last_log_term == last_log_term && args.last_log_index >= last_log_index);
+  if (args.pre_vote) {  // answers only; changes no state (thesis 9.6)
+    bool leader_recent =
+        last_leader_contact_.has_value() &&
+        std::chrono::steady_clock::now() - *last_leader_contact_ < config_.election_timeout_min;
+    return {current_term_,
+            role_ != Role::kLeader && args.term > current_term_ && up_to_date && !leader_recent};
+  }
   if (args.term < current_term_) {
     return {current_term_, false};
   }
@@ -93,10 +104,6 @@ RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
     ResetDeadline();
     read_cv_.notify_all();
   }
-  uint64_t last_log_term = LastLogTerm();
-  uint64_t last_log_index = log_.size();
-  bool up_to_date = args.last_log_term > last_log_term ||
-                    (args.last_log_term == last_log_term && args.last_log_index >= last_log_index);
   if (up_to_date && (voted_for_ == -1 || voted_for_ == args.candidate_id)) {
     SetTermAndVote(current_term_, args.candidate_id);
     ResetDeadline();
@@ -126,6 +133,7 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
   }
   role_ = Role::kFollower;
   leader_id_ = args.leader_id;
+  last_leader_contact_ = std::chrono::steady_clock::now();
   ResetDeadline();
   read_cv_.notify_all();
   if (args.prev_log_index > log_.size()) {
@@ -328,9 +336,55 @@ void RaftNode::Run() {
   }
 }
 
+// Asks a majority whether an election at current_term_ + 1 would win, without changing any term.
+// Returns false (deadline reset) if not, or if state changed meanwhile. Caller holds mutex_.
+bool RaftNode::PreVote(std::unique_lock<std::mutex>& lock) {
+  uint64_t term = current_term_ + 1;
+  auto contact = last_leader_contact_;
+  RequestVoteArgs args{term, id_, log_.size(), LastLogTerm(), true};
+
+  lock.unlock();
+  std::vector<std::future<std::optional<RequestVoteReply>>> futures;
+  futures.reserve(peers_.size());
+  for (int peer : peers_) {
+    futures.push_back(std::async(
+        std::launch::async, [this, peer, &args] { return transport_.RequestVote(peer, args); }));
+  }
+  std::vector<std::optional<RequestVoteReply>> replies;
+  replies.reserve(peers_.size());
+  for (auto& future : futures) {
+    replies.push_back(future.get());
+  }
+  lock.lock();
+
+  if (stop_ || current_term_ + 1 != term || role_ == Role::kLeader ||
+      contact != last_leader_contact_) {
+    return false;
+  }
+  std::size_t votes = 1;
+  for (const auto& reply : replies) {
+    if (reply.has_value() && reply->granted) {
+      ++votes;
+    } else if (reply.has_value() && reply->term > current_term_) {  // granted replies need no term
+      SetTermAndVote(reply->term, -1);
+      role_ = Role::kFollower;
+      ResetDeadline();
+      return false;
+    }
+  }
+  if (votes * 2 > peers_.size() + 1) {
+    return true;
+  }
+  ResetDeadline();
+  return false;
+}
+
 void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
   if (current_term_ == UINT64_MAX) {  // no wraparound
     ResetDeadline();
+    return;
+  }
+  if (!PreVote(lock)) {
     return;
   }
   uint64_t term = current_term_ + 1;

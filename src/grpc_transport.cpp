@@ -33,6 +33,7 @@ std::optional<RequestVoteReply> GrpcTransport::RequestVote(int peer, const Reque
   request.set_candidate_id(args.candidate_id);
   request.set_last_log_index(args.last_log_index);
   request.set_last_log_term(args.last_log_term);
+  request.set_pre_vote(args.pre_vote);
   v1::RequestVoteReply reply;
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() + deadline_);
