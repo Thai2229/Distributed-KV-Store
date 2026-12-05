@@ -166,6 +166,8 @@ TEST(ShardMapParseTest, RejectsMalformed) {
       "0=,a:1",                    // empty endpoint
       "0=a:1,,b:2",                // empty endpoint
       "a:1",                       // no shard id
+      "0=[::1]:5000",              // IPv6 literals are rejected
+      "0=[2001:db8::1]:9000",      // IPv6 literals are rejected
       "=a:1",                      // empty shard id
       "0a:1",                      // missing '='
       "0=a:1=b:2",                 // two '='

@@ -17,7 +17,9 @@ uint32_t SlotOf(std::string_view key);
 // Pure slot -> shard -> endpoints map. Shard i of N owns slots [i*256/N, (i+1)*256/N).
 class ShardMap {
  public:
-  // Spec: "0=h1:p,h2:p;1=h3:p,h4:p". Strict; returns nullopt on any violation.
+  // Spec: "0=h1:p,h2:p;1=h3:p,h4:p". Strict; returns nullopt on any violation. Endpoints are
+  // hostnames or IPv4 addresses with a port (IPv6 literals such as [::1]:5000 are rejected). The
+  // duplicate check is textual, so "A:1" and "a:1" count as different endpoints.
   static std::optional<ShardMap> Parse(std::string_view spec);
   // One shard, no endpoints: the unsharded default.
   static ShardMap Single();
@@ -30,6 +32,7 @@ class ShardMap {
   const std::vector<std::string>& Endpoints(uint32_t shard) const;
 
  private:
+  ShardMap() = default;  // a default-constructed map would have no shards; use Parse or Single
   std::vector<std::vector<std::string>> shards_;
 };
 
