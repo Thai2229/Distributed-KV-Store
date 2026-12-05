@@ -62,6 +62,10 @@ Wal::~Wal() {
   }
 }
 
+void Wal::Rewrite(const std::vector<std::string>& /*records*/) {
+  throw std::runtime_error("Wal::Rewrite not implemented");
+}
+
 void Wal::Append(std::string_view record) {
   if (record.size() > kMaxRecordBytes) {
     throw std::runtime_error("wal record too large");

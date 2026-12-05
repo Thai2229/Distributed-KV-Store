@@ -26,6 +26,8 @@ class Wal {
   // Returns every valid record in order. Stops at the first torn or CRC-mismatched record and
   // truncates the file to the end of the last good record.
   std::vector<std::string> Replay();
+  // Atomically replaces the file contents with exactly these records.
+  void Rewrite(const std::vector<std::string>& records);
 
  private:
   std::filesystem::path path_;

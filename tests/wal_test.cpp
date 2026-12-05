@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -22,7 +23,17 @@ class WalTest : public ::testing::Test {
              ::testing::UnitTest::GetInstance()->current_test_info()->name());
     std::filesystem::remove(path_);
   }
-  void TearDown() override { std::filesystem::remove(path_); }
+  void TearDown() override {
+    std::filesystem::permissions(path_.parent_path() / (path_.filename().string() + "_dir"),
+                                 std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::add, ignored_);
+    std::filesystem::remove_all(path_.parent_path() / (path_.filename().string() + "_dir"));
+    std::filesystem::remove_all(path_.string() + ".tmp");
+    std::filesystem::remove(path_.string() + ".victim");
+    std::filesystem::remove(path_);
+  }
+
+  std::error_code ignored_;
 
   std::filesystem::path path_;
 };
@@ -152,4 +163,110 @@ TEST_F(WalTest, OpenSymlinkThrows) {
 TEST_F(WalTest, OpenDirectoryThrows) {
   std::filesystem::create_directory(path_);
   EXPECT_THROW(Wal{path_}, std::runtime_error);
+}
+
+TEST_F(WalTest, RewriteReplacesContentsExactly) {
+  Wal wal(path_);
+  wal.Append("a");
+  wal.Append("b");
+  wal.Append("c");
+  wal.Rewrite({"x", "", "y"});
+  EXPECT_EQ(wal.Replay(), (Records{"x", "", "y"}));
+  Wal reopened(path_);
+  EXPECT_EQ(reopened.Replay(), (Records{"x", "", "y"}));
+}
+
+TEST_F(WalTest, RewriteWithNoRecordsEmptiesTheLog) {
+  Wal wal(path_);
+  wal.Append("a");
+  wal.Rewrite({});
+  EXPECT_TRUE(wal.Replay().empty());
+  wal.Append("after");
+  EXPECT_EQ(wal.Replay(), (Records{"after"}));
+}
+
+TEST_F(WalTest, AppendAfterRewriteLandsInNewFile) {
+  Wal wal(path_);
+  wal.Append("old1");
+  wal.Append("old2");
+  wal.Rewrite({"new"});
+  wal.Append("z1");
+  wal.Append("z2");
+  EXPECT_EQ(wal.Replay(), (Records{"new", "z1", "z2"}));
+  Wal reopened(path_);
+  EXPECT_EQ(reopened.Replay(), (Records{"new", "z1", "z2"}));
+  EXPECT_FALSE(std::filesystem::exists(path_.string() + ".tmp"));
+}
+
+TEST_F(WalTest, RewriteTwiceKeepsOnlyLatest) {
+  Wal wal(path_);
+  wal.Append("a");
+  wal.Rewrite({"b"});
+  wal.Rewrite({"c", "d"});
+  wal.Append("e");
+  EXPECT_EQ(wal.Replay(), (Records{"c", "d", "e"}));
+}
+
+TEST_F(WalTest, RewriteDoesNotReuseLeftoverTmpFile) {
+  {
+    std::ofstream tmp(path_.string() + ".tmp");
+    tmp << "garbage that is not a valid record stream";
+  }
+  Wal wal(path_);
+  wal.Append("old");
+  wal.Rewrite({"new"});
+  EXPECT_EQ(wal.Replay(), (Records{"new"}));
+  EXPECT_FALSE(std::filesystem::exists(path_.string() + ".tmp"));
+}
+
+TEST_F(WalTest, RewriteDoesNotWriteThroughHardlinkedTmp) {
+  std::string victim = path_.string() + ".victim";
+  {
+    std::ofstream out(victim);
+    out << "precious";
+  }
+  std::filesystem::create_hard_link(victim, path_.string() + ".tmp");
+  Wal wal(path_);
+  wal.Append("old");
+  wal.Rewrite({"new"});
+  EXPECT_EQ(wal.Replay(), (Records{"new"}));
+  std::ifstream in(victim);
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(content, "precious");
+}
+
+TEST_F(WalTest, RewriteFailureBeforeRenameLeavesOldFileAndWalUsable) {
+  Wal wal(path_);
+  wal.Append("a");
+  wal.Append("b");
+  // A non-empty directory squats on the tmp name, so creating the tmp file must fail.
+  std::filesystem::create_directories(path_.string() + ".tmp/sub");
+  EXPECT_THROW(wal.Rewrite({"x"}), std::runtime_error);
+  EXPECT_EQ(wal.Replay(), (Records{"a", "b"}));
+  wal.Append("c");
+  EXPECT_EQ(wal.Replay(), (Records{"a", "b", "c"}));
+  std::filesystem::remove_all(path_.string() + ".tmp");
+  wal.Rewrite({"x"});
+  EXPECT_EQ(wal.Replay(), (Records{"x"}));
+  wal.Append("y");
+  EXPECT_EQ(wal.Replay(), (Records{"x", "y"}));
+}
+
+TEST_F(WalTest, RewriteInUnwritableDirectoryLeavesOldFileAndWalUsable) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "root ignores directory permissions";
+  }
+  std::filesystem::path dir = path_.parent_path() / (path_.filename().string() + "_dir");
+  std::filesystem::create_directories(dir);
+  Wal wal(dir / "wal");
+  wal.Append("a");
+  std::filesystem::permissions(
+      dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+  EXPECT_THROW(wal.Rewrite({"x"}), std::runtime_error);
+  EXPECT_EQ(wal.Replay(), (Records{"a"}));
+  wal.Append("b");
+  EXPECT_EQ(wal.Replay(), (Records{"a", "b"}));
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+  wal.Rewrite({"x"});
+  EXPECT_EQ(wal.Replay(), (Records{"x"}));
 }

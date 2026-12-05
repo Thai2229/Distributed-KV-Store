@@ -17,7 +17,8 @@ constexpr std::size_t kMaxBatch = 64;
 }  // namespace
 
 RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
-                   const std::filesystem::path& state_path, RaftConfig config, ApplyFn apply)
+                   const std::filesystem::path& state_path, RaftConfig config, ApplyFn apply,
+                   SnapshotHooks /*hooks*/)
     : id_(id),
       peers_(std::move(peers)),
       transport_(transport),
@@ -216,6 +217,8 @@ uint64_t RaftNode::LastLogIndex() const {
   std::lock_guard lock(mutex_);
   return log_.size();
 }
+
+uint64_t RaftNode::SnapshotIndex() const { return 0; }
 
 uint64_t RaftNode::CommitIndex() const {
   std::lock_guard lock(mutex_);

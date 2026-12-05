@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -75,6 +76,12 @@ struct RaftConfig {
   std::chrono::milliseconds election_timeout_min{150};
   std::chrono::milliseconds election_timeout_max{300};
   std::chrono::milliseconds heartbeat_interval{50};
+  uint64_t snapshot_threshold = 0;  // compact after this many applied entries; 0 disables
+};
+
+struct SnapshotHooks {
+  std::function<std::string()> take;
+  std::function<void(std::string_view)> restore;
 };
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
@@ -85,7 +92,8 @@ enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 class RaftNode {
  public:
   RaftNode(int id, std::vector<int> peers, Transport& transport,
-           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {});
+           const std::filesystem::path& state_path, RaftConfig config = {}, ApplyFn apply = {},
+           SnapshotHooks hooks = {});
   ~RaftNode();  // calls Stop()
   RaftNode(const RaftNode&) = delete;
   RaftNode& operator=(const RaftNode&) = delete;
@@ -107,6 +115,7 @@ class RaftNode {
   // The log is 1-indexed. EntryAt returns nullopt outside [1, LastLogIndex()].
   uint64_t LastLogIndex() const;
   uint64_t CommitIndex() const;
+  uint64_t SnapshotIndex() const;
   std::optional<LogEntry> EntryAt(uint64_t index) const;
 
   // Linearizable read barrier (Raft ReadIndex). Only a leader returns a value. It
