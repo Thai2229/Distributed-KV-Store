@@ -57,19 +57,41 @@ struct AppendEntriesReply {
   uint64_t conflict_index = 0;
 };
 
+struct InstallSnapshotArgs {
+  uint64_t term;
+  int leader_id;
+  uint64_t last_included_index;
+  uint64_t last_included_term;
+  uint64_t offset;
+  std::string data;
+  bool done;
+  uint64_t total_size = 0;  // size of the whole snapshot; the same on every chunk
+  uint32_t data_crc = 0;    // Crc32 of the whole snapshot; the same on every chunk
+};
+
+struct InstallSnapshotReply {
+  uint64_t term;
+  bool success;
+};
+
 // Called in order, exactly once per committed index, from an applier thread and never while the
 // node mutex is held. After a restart, applying starts again from index 1.
 // Runs on the applier thread: must not throw or call Stop() on the same node.
 using ApplyFn = std::function<void(uint64_t index, const std::string& command)>;
 
 // nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer
-// otherwise stalls heartbeats and Stop().
+// otherwise stalls heartbeats and Stop(). InstallSnapshot runs on a sender thread and must not
+// throw: report any failure as nullopt.
 class Transport {
  public:
   virtual ~Transport() = default;
   virtual std::optional<RequestVoteReply> RequestVote(int peer, const RequestVoteArgs& args) = 0;
   virtual std::optional<AppendEntriesReply> AppendEntries(int peer,
                                                           const AppendEntriesArgs& args) = 0;
+  virtual std::optional<InstallSnapshotReply> InstallSnapshot(int /*peer*/,
+                                                              const InstallSnapshotArgs& /*args*/) {
+    return std::nullopt;
+  }
 };
 
 struct RaftConfig {
@@ -77,10 +99,14 @@ struct RaftConfig {
   std::chrono::milliseconds election_timeout_max{300};
   std::chrono::milliseconds heartbeat_interval{50};
   uint64_t snapshot_threshold = 0;  // compact after this many applied entries; 0 disables
+  std::size_t snapshot_chunk_bytes = kMaxBatchBytes;  // InstallSnapshot chunk size
 };
 
 struct SnapshotHooks {
   std::function<std::string()> take;
+  // Replaces the whole state machine. Runs on the applier thread (also at boot). If it throws a
+  // std::exception it MUST leave the state machine unchanged: an installing node then replies
+  // false and carries on as before (at boot the exception propagates out of the constructor).
   std::function<void(std::string_view)> restore;
 };
 
@@ -104,6 +130,7 @@ class RaftNode {
 
   RequestVoteReply HandleRequestVote(const RequestVoteArgs& args);
   AppendEntriesReply HandleAppendEntries(const AppendEntriesArgs& args);
+  InstallSnapshotReply HandleInstallSnapshot(const InstallSnapshotArgs& args);
 
   Role GetRole() const;
   uint64_t Term() const;
@@ -150,6 +177,19 @@ class RaftNode {
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
+  // Applier thread only: installs pending_install_ (restore, durable snapshot file, then log
+  // rewrite). Unlocks mutex_ around the hooks and file write.
+  void InstallPending(std::unique_lock<std::mutex>& lock);
+  void ClearIncoming();  // frees the partial incoming snapshot; caller holds mutex_
+  // Caller holds mutex_. Starts the peer's sender thread unless one runs or the backoff is active.
+  void StartSnapshotSender(std::size_t peer, uint64_t term);
+  void SendSnapshot(std::size_t peer, uint64_t term);  // sender thread body
+
+  struct PendingInstall {
+    uint64_t index;
+    uint64_t term;
+    std::string data;
+  };
 
   int id_;
   std::vector<int> peers_;
@@ -163,9 +203,14 @@ class RaftNode {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable apply_cv_;
-  std::condition_variable read_cv_;  // ReadIndex waiters
+  std::condition_variable read_cv_;     // ReadIndex waiters
+  std::condition_variable install_cv_;  // HandleInstallSnapshot waiting for the applier
   std::thread ticker_;
   std::thread applier_;
+  std::vector<std::thread> senders_;  // per peers_ position: InstallSnapshot transfers
+  std::vector<bool> sending_;         // per peers_ position: a transfer is running
+  std::vector<unsigned> snap_fails_;  // per peers_ position: consecutive failed transfers
+  std::vector<std::chrono::steady_clock::time_point> snap_retry_;  // earliest next transfer
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
   std::optional<std::chrono::steady_clock::time_point> last_leader_contact_;
@@ -176,6 +221,16 @@ class RaftNode {
   std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
   uint64_t snapshot_index_ = 0;  // 0 = no snapshot
   uint64_t snapshot_term_ = 0;
+  int incoming_leader_ = -1;   // one partial snapshot from one leader in one term
+  uint32_t incoming_crc_ = 0;  // Crc32 and total_size are fixed by the offset-0 chunk
+  bool incoming_active_ = false;
+  uint64_t incoming_term_ = 0;
+  uint64_t incoming_index_ = 0;
+  uint64_t incoming_total_ = 0;
+  uint64_t incoming_last_term_ = 0;
+  std::string incoming_buf_;
+  std::optional<PendingInstall> pending_install_;  // handed to the applier
+  bool install_active_ = false;                    // pending or being installed
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
   uint64_t round_ = 0;                 // heartbeat rounds started

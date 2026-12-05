@@ -48,6 +48,14 @@ class FakeNetwork {
       }
       return target->HandleAppendEntries(args);
     }
+    std::optional<kvstore::InstallSnapshotReply> InstallSnapshot(
+        int peer, const kvstore::InstallSnapshotArgs& args) override {
+      kvstore::RaftNode* target = net_.Route(from_, peer);
+      if (target == nullptr) {
+        return std::nullopt;
+      }
+      return target->HandleInstallSnapshot(args);
+    }
 
    private:
     FakeNetwork& net_;
