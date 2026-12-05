@@ -25,6 +25,7 @@ struct RequestVoteArgs {
   int candidate_id;
   uint64_t last_log_index;
   uint64_t last_log_term;
+  bool pre_vote{false};
 };
 
 struct RequestVoteReply {
