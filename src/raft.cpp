@@ -66,6 +66,10 @@ RaftNode::RaftNode(int id, std::vector<int> peers, Transport& transport,
     first = false;
   }
   std::optional<SnapshotFile> snap = ReadSnapshotFile(snap_path_);  // throws if corrupt
+  if (snap.has_value() &&
+      (snap->last_index > (uint64_t{1} << 62) || (snap->last_index > 0 && snap->last_term == 0))) {
+    throw std::runtime_error("raft: snapshot has an impossible index or term");
+  }
   uint64_t covered_index = 0;
   if (snap.has_value()) {
     covered_index = snap->last_index;
@@ -552,11 +556,10 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   last_round_start_ = std::chrono::steady_clock::now();
   std::vector<AppendEntriesArgs> sent;
   sent.reserve(peers_.size());
-  std::vector<bool> reachable(peers_.size(), true);
   for (std::size_t i = 0; i < peers_.size(); ++i) {
     if (next_index_[i] <= snapshot_index_) {  // step 3 sends an InstallSnapshot here
-      reachable[i] = false;
-      sent.push_back({});
+      // Meanwhile: an empty heartbeat anchored at the snapshot keeps the peer acking.
+      sent.push_back({term, id_, snapshot_index_, snapshot_term_, {}, commit_index_});
       continue;
     }
     uint64_t prev = next_index_[i] - 1;
@@ -580,11 +583,9 @@ void RaftNode::Heartbeat(std::unique_lock<std::mutex>& lock) {
   std::vector<std::future<std::optional<AppendEntriesReply>>> futures;
   futures.resize(peers_.size());
   for (std::size_t i = 0; i < peers_.size(); ++i) {
-    if (reachable[i]) {
-      futures[i] = std::async(std::launch::async, [this, i, &sent] {
-        return transport_.AppendEntries(peers_[i], sent[i]);
-      });
-    }
+    futures[i] = std::async(std::launch::async, [this, i, &sent] {
+      return transport_.AppendEntries(peers_[i], sent[i]);
+    });
   }
   std::vector<std::optional<AppendEntriesReply>> replies;
   replies.reserve(peers_.size());
