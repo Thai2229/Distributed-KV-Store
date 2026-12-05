@@ -1,0 +1,110 @@
+#include <charconv>
+#include <csignal>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+
+#include "kvstore/kv_server.h"
+
+namespace {
+
+int Fail(const std::string& message) {
+  std::cerr
+      << "kvserver: " << message
+      << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]\n";
+  return 2;
+}
+
+bool ParseInt(const std::string& text, int min, int max, int& out) {
+  const char* end = text.data() + text.size();
+  auto [stop, error] = std::from_chars(text.data(), end, out);
+  return error == std::errc() && stop == end && out >= min && out <= max;
+}
+
+bool ValidAddress(const std::string& address, int min_port) {
+  auto colon = address.rfind(':');
+  int port = 0;
+  return colon != std::string::npos && colon > 0 &&
+         ParseInt(address.substr(colon + 1), min_port, 65535, port);
+}
+
+// "2=host:port,3=host:port"; empty means no peers.
+bool ParsePeers(const std::string& text, int self, std::map<int, std::string>& peers) {
+  std::size_t start = 0;
+  while (!text.empty() && start <= text.size()) {
+    auto end = text.find(',', start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    std::string item = text.substr(start, end - start);
+    auto equals = item.find('=');
+    int id = 0;
+    if (equals == std::string::npos || !ParseInt(item.substr(0, equals), 1, 1 << 30, id) ||
+        id == self || !ValidAddress(item.substr(equals + 1), 1) ||
+        !peers.emplace(id, item.substr(equals + 1)).second) {
+      return false;
+    }
+    start = end + 1;
+  }
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  kvstore::ServerConfig config{0, "", {}, ""};
+  std::string peers;
+  std::set<std::string> seen;
+  for (int i = 1; i < argc; i += 2) {
+    std::string flag = argv[i];
+    if (i + 1 >= argc || !seen.insert(flag).second) {
+      return Fail("missing value or repeated flag: " + flag);
+    }
+    std::string value = argv[i + 1];
+    if (flag == "--id" && ParseInt(value, 1, 1 << 30, config.id)) {
+      continue;
+    }
+    if (flag == "--listen" && ValidAddress(value, 0)) {
+      config.listen_address = value;
+    } else if (flag == "--data-dir" && !value.empty()) {
+      config.data_dir = value;
+    } else if (flag == "--peers") {
+      peers = value;
+    } else {
+      return Fail("invalid flag or value: " + flag.append(" ").append(value));
+    }
+  }
+  if (config.id == 0 || config.listen_address.empty() || config.data_dir.empty() ||
+      !ParsePeers(peers, config.id, config.peers)) {
+    return Fail("--id, --listen, --data-dir are required and --peers must be valid");
+  }
+
+  // Block before Start() so every gRPC thread inherits the mask and sigwait gets the signal.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+
+  if (!config.listen_address.starts_with("127.0.0.1:") &&
+      !config.listen_address.starts_with("localhost:") &&
+      !config.listen_address.starts_with("[::1]:")) {
+    std::cerr << "kvserver: warning: --listen " << config.listen_address
+              << " is not loopback; no TLS or authentication: bind to loopback or a trusted "
+                 "network\n";
+  }
+  kvstore::KvServer server(config);
+  try {
+    server.Start();
+  } catch (const std::exception& error) {
+    std::cerr << "kvserver: " << error.what() << "\n";
+    return 1;
+  }
+  std::cerr << "kvserver: node " << config.id << " listening on " << config.listen_address
+            << " (port " << server.Port() << ")\n";
+  int signal_number = 0;
+  sigwait(&signals, &signal_number);
+  server.Stop();
+  return 0;
+}

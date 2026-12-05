@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -15,6 +16,9 @@
 #include "kvstore/wal.h"
 
 namespace kvstore {
+
+// Bytes of entry commands per AppendEntries batch; a batch always carries at least one entry.
+constexpr std::size_t kMaxBatchBytes = std::size_t{1024} * 1024;
 
 struct RequestVoteArgs {
   uint64_t term;
