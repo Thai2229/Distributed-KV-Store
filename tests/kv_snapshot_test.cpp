@@ -692,17 +692,8 @@ TEST_F(SnapshotFileTest, ReadingDirectoryOrDeviceThrows) {
 
 namespace {
 
-// The serializer for a point-in-time copy of `store`; empty (with a failure message) until
-// KvStore::Capture exists.
-template <class Store>
-std::function<std::string()> CaptureOf(Store& store) {
-  if constexpr (requires { store.Capture(); }) {
-    return store.Capture();
-  } else {
-    ADD_FAILURE() << "KvStore::Capture() does not exist yet";
-    return {};
-  }
-}
+// The serializer for a point-in-time copy of `store`.
+std::function<std::string()> CaptureOf(KvStore& store) { return store.Capture(); }
 
 }  // namespace
 
@@ -751,8 +742,10 @@ TEST(KvCapture, CaptureWhilePutsRunIsAConsistentPrefixOfTheWrites) {
   while (written.load() < 200) {
     std::this_thread::yield();
   }
+  int low = written.load();
   auto serialize = CaptureOf(store);
-  while (written.load() < 2000) {
+  int high = written.load();  // the writer is free-running: bound the copy by what it had written
+  while (written.load() < high + 1000) {
     std::this_thread::yield();
   }
   stop = true;
@@ -763,8 +756,9 @@ TEST(KvCapture, CaptureWhilePutsRunIsAConsistentPrefixOfTheWrites) {
   KvStore restored;
   restored.Restore(first);
   std::size_t size = restored.Size();
-  EXPECT_GE(size, 200U);
-  EXPECT_LT(size, 2000U) << "the copy kept growing with the live store";
+  EXPECT_GE(size, static_cast<std::size_t>(low));
+  EXPECT_LE(size, static_cast<std::size_t>(high) + 1)
+      << "the copy kept growing with the live store";
   for (std::size_t i = 0; i < size; ++i) {
     EXPECT_EQ(restored.Get("key" + std::to_string(i)).value_or(""), "value" + std::to_string(i));
   }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -28,6 +29,34 @@ std::uint64_t GetLe(std::string_view data, std::size_t off, int bytes) {
     v |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[off + i])) << (8 * i);
   }
   return v;
+}
+
+void CheckSnapshotLimits(std::size_t entries, std::uint64_t bytes) {
+  if (entries > kMaxSnapshotEntries || bytes > kMaxSnapshotBytes) {
+    throw std::runtime_error("store too large to snapshot");
+  }
+}
+
+std::string SerializeMap(const std::unordered_map<std::string, std::string>& map) {
+  std::vector<const std::pair<const std::string, std::string>*> entries;
+  entries.reserve(map.size());
+  std::size_t total = 8;
+  for (const auto& kv : map) {
+    entries.push_back(&kv);
+    total += 8 + kv.first.size() + kv.second.size();
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const auto* x, const auto* y) { return x->first < y->first; });
+  std::string out;
+  out.reserve(total);
+  PutLe(out, entries.size(), 8);
+  for (const auto* kv : entries) {
+    PutLe(out, kv->first.size(), 4);
+    out += kv->first;
+    PutLe(out, kv->second.size(), 4);
+    out += kv->second;
+  }
+  return out;
 }
 
 }  // namespace
@@ -75,28 +104,16 @@ std::uint64_t KvStore::ApproxBytes() const {
 
 std::string KvStore::Serialize() const {
   std::shared_lock lock(mutex_);
-  if (map_.size() > kMaxSnapshotEntries || approx_bytes_ > kMaxSnapshotBytes) {
-    throw std::runtime_error("store too large to snapshot");
-  }
-  std::vector<const std::pair<const std::string, std::string>*> entries;
-  entries.reserve(map_.size());
-  std::size_t total = 8;
-  for (const auto& kv : map_) {
-    entries.push_back(&kv);
-    total += 8 + kv.first.size() + kv.second.size();
-  }
-  std::sort(entries.begin(), entries.end(),
-            [](const auto* x, const auto* y) { return x->first < y->first; });
-  std::string out;
-  out.reserve(total);
-  PutLe(out, entries.size(), 8);
-  for (const auto* kv : entries) {
-    PutLe(out, kv->first.size(), 4);
-    out += kv->first;
-    PutLe(out, kv->second.size(), 4);
-    out += kv->second;
-  }
-  return out;
+  CheckSnapshotLimits(map_.size(), approx_bytes_);
+  return SerializeMap(map_);
+}
+
+std::function<std::string()> KvStore::Capture() const {
+  std::shared_lock lock(mutex_);
+  CheckSnapshotLimits(map_.size(),
+                      approx_bytes_);  // before copying: an oversize store costs nothing
+  auto copy = std::make_shared<const std::unordered_map<std::string, std::string>>(map_);
+  return [copy] { return SerializeMap(*copy); };
 }
 
 void KvStore::Restore(std::string_view data) {
