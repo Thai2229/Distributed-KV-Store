@@ -23,3 +23,13 @@ jobs:
         run: docker build -t kvstore .
       - name: Compose config
         run: docker compose config -q
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r python/requirements.txt
+      - name: Unit tests (the integration test is skipped without KV_BUILD_DIR)
+        run: python -m pytest python/tests
