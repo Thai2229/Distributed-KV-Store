@@ -80,7 +80,8 @@ struct InstallSnapshotReply {
 using ApplyFn = std::function<void(uint64_t index, const std::string& command)>;
 
 // nullopt means the peer is unreachable. Each call MUST be bounded by a deadline: a hung peer
-// otherwise stalls heartbeats and Stop().
+// otherwise stalls heartbeats and Stop(). InstallSnapshot runs on a sender thread and must not
+// throw: report any failure as nullopt.
 class Transport {
  public:
   virtual ~Transport() = default;
@@ -103,6 +104,9 @@ struct RaftConfig {
 
 struct SnapshotHooks {
   std::function<std::string()> take;
+  // Replaces the whole state machine. Runs on the applier thread (also at boot). If it throws a
+  // std::exception it MUST leave the state machine unchanged: an installing node then replies
+  // false and carries on as before (at boot the exception propagates out of the constructor).
   std::function<void(std::string_view)> restore;
 };
 
@@ -205,6 +209,7 @@ class RaftNode {
   std::thread applier_;
   std::vector<std::thread> senders_;  // per peers_ position: InstallSnapshot transfers
   std::vector<bool> sending_;         // per peers_ position: a transfer is running
+  std::vector<unsigned> snap_fails_;  // per peers_ position: consecutive failed transfers
   std::vector<std::chrono::steady_clock::time_point> snap_retry_;  // earliest next transfer
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
@@ -216,8 +221,12 @@ class RaftNode {
   std::vector<LogEntry> log_;    // log_[i] is index snapshot_index_ + i + 1
   uint64_t snapshot_index_ = 0;  // 0 = no snapshot
   uint64_t snapshot_term_ = 0;
-  bool incoming_active_ = false;  // one partial snapshot from the current leader
+  int incoming_leader_ = -1;   // one partial snapshot from one leader in one term
+  uint32_t incoming_crc_ = 0;  // Crc32 and total_size are fixed by the offset-0 chunk
+  bool incoming_active_ = false;
+  uint64_t incoming_term_ = 0;
   uint64_t incoming_index_ = 0;
+  uint64_t incoming_total_ = 0;
   uint64_t incoming_last_term_ = 0;
   std::string incoming_buf_;
   std::optional<PendingInstall> pending_install_;  // handed to the applier
