@@ -18,3 +18,18 @@ target_link_libraries(kvserver_process_test PRIVATE kvstore_core GTest::gtest_ma
 target_compile_definitions(kvserver_process_test PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>")
 add_dependencies(kvserver_process_test kvserver)
 gtest_discover_tests(kvserver_process_test PROPERTIES TIMEOUT 120)
+
+add_executable(kv_client_tests kv_client_test.cpp)
+target_link_libraries(kv_client_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(kv_client_tests PROPERTIES TIMEOUT 300)
+
+add_executable(bench_tests bench_test.cpp)
+target_link_libraries(bench_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(bench_tests PROPERTIES TIMEOUT 120)
+
+add_executable(kvctl_process_test kvctl_process_test.cpp)
+target_link_libraries(kvctl_process_test PRIVATE kvstore_core GTest::gtest_main)
+target_compile_definitions(kvctl_process_test PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>"
+                                                      KVCTL_BINARY="$<TARGET_FILE:kvctl>")
+add_dependencies(kvctl_process_test kvserver kvctl)
+gtest_discover_tests(kvctl_process_test PROPERTIES TIMEOUT 120)
