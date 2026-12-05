@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libgtest-dev clang-format clang-tidy
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build -j4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Format check
+        run: find src include tests -name '*.cpp' -o -name '*.h' | xargs clang-format --dry-run -Werror
+      - name: Lint
+        run: clang-tidy -p build src/*.cpp tests/*.cpp
