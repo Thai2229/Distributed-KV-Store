@@ -48,7 +48,7 @@ ops=2000 errors=0 seconds=1.10665 ops_per_sec=1807.25 p50_us=4053.09 p99_us=8332
 
 Every write waits for an fsync on a majority, so this is bounded by disk latency. Treat it as a rough figure.
 
-`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again.
+`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart.
 
 ## Known limits
 
