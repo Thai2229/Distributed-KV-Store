@@ -33,13 +33,14 @@ class Cluster {
       }
     }
     kvstore::ServerConfig config{i + 1, Address(i), peers, dir_ / std::to_string(i)};
-    config.raft = kFast;
+    config.raft = raft;
     config.request_timeout = request_timeout;
     auto& server = servers_.at(static_cast<std::size_t>(i));
     server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
   }
   std::chrono::milliseconds request_timeout{3000};
+  kvstore::RaftConfig raft = kFast;  // used by the next Start()
   void StartAll() {
     for (int i = 0; i < static_cast<int>(ports_.size()); ++i) {
       Start(i);

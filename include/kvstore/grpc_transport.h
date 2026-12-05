@@ -23,6 +23,9 @@ class GrpcTransport : public Transport {
 
   std::optional<RequestVoteReply> RequestVote(int peer, const RequestVoteArgs& args) override;
   std::optional<AppendEntriesReply> AppendEntries(int peer, const AppendEntriesArgs& args) override;
+  // Deadline is max(deadline, 2 s): a chunk can be 1 MiB. Never throws.
+  std::optional<InstallSnapshotReply> InstallSnapshot(int peer,
+                                                      const InstallSnapshotArgs& args) override;
 
  private:
   std::map<int, std::string> peer_addresses_;

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <exception>
 #include <future>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -306,6 +307,7 @@ InstallSnapshotReply RaftNode::HandleInstallSnapshot(const InstallSnapshotArgs& 
     incoming_last_term_ = args.last_included_term;
     incoming_total_ = args.total_size;
     incoming_crc_ = args.data_crc;
+    incoming_running_crc_ = 0;
   } else if (!incoming_active_ || incoming_term_ != args.term ||
              incoming_leader_ != args.leader_id || incoming_index_ != index ||
              incoming_last_term_ != args.last_included_term || incoming_total_ != args.total_size ||
@@ -313,25 +315,18 @@ InstallSnapshotReply RaftNode::HandleInstallSnapshot(const InstallSnapshotArgs& 
     return {current_term_, false};  // the leader restarts from offset 0
   }
   incoming_buf_.append(args.data);
+  incoming_running_crc_ =
+      kvstore::Crc32(args.data, incoming_running_crc_);  // per chunk: O(1) at the end
   if (!args.done) {
     return {current_term_, true};
   }
   uint64_t term = current_term_;
   uint64_t total = incoming_total_;
-  uint32_t crc = incoming_crc_;
+  bool intact = incoming_running_crc_ == incoming_crc_;
   std::string whole = std::move(incoming_buf_);
   ClearIncoming();
-  if (whole.size() != total || !applier_.joinable()) {
+  if (!intact || whole.size() != total || !applier_.joinable()) {
     return {current_term_, false};
-  }
-  lock.unlock();  // the checksum of a big snapshot is not computed under the node mutex
-  bool intact = kvstore::Crc32(whole) == crc;
-  lock.lock();
-  if (!intact || stop_ || current_term_ != term || install_active_) {
-    return {current_term_, false};
-  }
-  if (index <= commit_index_) {
-    return {current_term_, true};
   }
   // The applier owns the state machine: hand it the snapshot and wait for the outcome.
   pending_install_ = PendingInstall{index, args.last_included_term, std::move(whole)};
@@ -467,22 +462,43 @@ void RaftNode::ApplyLoop() {
     lock.lock();
     last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
     read_cv_.notify_all();
-    if (config_.snapshot_threshold > 0 && hooks_.take &&
-        last_applied_ - snapshot_index_ >= config_.snapshot_threshold) {
-      TakeSnapshot(lock);
+    if (config_.snapshot_threshold > 0 && hooks_.take) {
+      uint64_t threshold = config_.snapshot_threshold;
+      if (hooks_.approx_bytes) {
+        threshold = std::max(threshold, hooks_.approx_bytes() / 4096);
+      }
+      if (last_applied_ - snapshot_index_ >= threshold &&
+          last_applied_ - snapshot_attempt_ >= threshold) {
+        TakeSnapshot(lock);
+      }
     }
   }
 }
 
-// A throw from take(), the snapshot write or the log rewrite is fail-stop, like apply_.
+// A std::exception from take() or the snapshot write (e.g. over the size limit) skips this attempt:
+// no file or log change, and the next attempt waits for another snapshot_threshold entries. A throw
+// from the log rewrite is fail-stop, like apply_.
 void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   uint64_t index = last_applied_;
   uint64_t term = TermAt(index).value_or(0);
   lock.unlock();
   // The applier is the only applier, so the state machine is exactly at index.
-  std::string data = hooks_.take();
-  WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
+  try {
+    std::string data = hooks_.take();
+    WriteSnapshotFile(snap_path_, index, term, data);  // durable before the log is rewritten
+  } catch (const std::exception& e) {
+    lock.lock();
+    snapshot_attempt_ = index;
+    auto now = std::chrono::steady_clock::now();
+    if (!last_snapshot_warn_.has_value() ||
+        now - *last_snapshot_warn_ >= std::chrono::seconds(60)) {
+      last_snapshot_warn_ = now;
+      std::cerr << "raft: snapshot failed: " << e.what() << " (the log keeps growing)\n";
+    }
+    return;
+  }
   lock.lock();
+  snapshot_attempt_ = 0;
   if (stop_) {
     return;  // snapshot without a rewritten log is a state recovery handles
   }
@@ -494,8 +510,8 @@ void RaftNode::TakeSnapshot(std::unique_lock<std::mutex>& lock) {
   log_wal_.Rewrite(LogRecords());
 }
 
-// A throw from restore leaves everything as it was (see SnapshotHooks); one from the snapshot write
-// or the log rewrite is fail-stop, like apply_.
+// A throw from restore leaves everything as it was (see SnapshotHooks); a failed snapshot write is
+// undone by restoring the previous state; one from the log rewrite is fail-stop, like apply_.
 void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
   if (!pending_install_.has_value()) {
     return;
@@ -505,14 +521,36 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
   if (install.index > commit_index_) {
     lock.unlock();
     // The applier is the only caller of restore and apply_, so nothing applies meanwhile.
+    // Restore mutates the state machine before the file write can fail, so keep a copy of the
+    // current state to put back (costs one more copy of the state in memory during the install).
+    // If it cannot be taken the install is refused; without a take hook a write failure is
+    // fail-stop. If putting the copy back fails the state is unknowable: abort.
     bool restored = true;
+    std::optional<std::string> prev;
     try {
+      if (hooks_.take) {
+        prev = hooks_.take();
+      }
       hooks_.restore(install.data);
     } catch (const std::exception&) {
       restored = false;
     }
     if (restored) {
-      WriteSnapshotFile(snap_path_, install.index, install.term, install.data);  // before the log
+      try {
+        WriteSnapshotFile(snap_path_, install.index, install.term, install.data);  // before the log
+      } catch (const std::exception& e) {
+        if (!prev.has_value()) {
+          throw;
+        }
+        restored = false;
+        std::cerr << "raft: snapshot install failed: " << e.what() << "\n";
+        try {
+          hooks_.restore(*prev);
+        } catch (const std::exception& e2) {
+          std::cerr << "raft: cannot restore the previous state: " << e2.what() << "\n";
+          std::abort();
+        }
+      }
     }
     lock.lock();
     if (restored && !stop_) {
@@ -530,6 +568,11 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
       log_wal_.Rewrite(LogRecords());
       last_applied_ = install.index;
       read_cv_.notify_all();
+      if (hooks_.installed) {
+        lock.unlock();
+        hooks_.installed(install.index);
+        lock.lock();
+      }
     }
   }
   install_active_ = false;

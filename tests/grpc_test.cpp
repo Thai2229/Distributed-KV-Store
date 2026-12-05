@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -14,8 +15,10 @@
 
 #include "cluster_fixture.h"
 #include "kv.grpc.pb.h"
+#include "kvstore/crc32.h"
 #include "kvstore/grpc_transport.h"
 #include "kvstore/kv_server.h"
+#include "kvstore/kv_store.h"
 #include "net_util.h"
 
 namespace v1 = kvstore::v1;
@@ -146,6 +149,22 @@ v1::AppendEntriesArgs LeaderArgs(int leader_id) {
   return args;
 }
 
+// A valid KvStore snapshot of one key, as the leader's SendSnapshot would carry it.
+std::string OneKeySnapshot() {
+  kvstore::KvStore store;
+  store.Put("snap-key", "snap-value");
+  return store.Serialize();
+}
+
+v1::InstallSnapshotArgs SnapshotChunk(int leader_id) {
+  v1::InstallSnapshotArgs args;
+  args.set_term(5);
+  args.set_leader_id(leader_id);
+  args.set_last_included_index(3);
+  args.set_last_included_term(5);
+  return args;
+}
+
 }  // namespace
 
 // ---- (A) GrpcTransport ----
@@ -175,6 +194,109 @@ TEST(GrpcTransportTest, UnknownPeerReturnsNullopt) {
   kvstore::GrpcTransport transport({{2, Addr(FreePorts(1).at(0))}});
   EXPECT_FALSE(transport.RequestVote(7, {1, 1, 0, 0}).has_value());
   EXPECT_FALSE(transport.AppendEntries(7, {1, 1}).has_value());
+}
+
+TEST(GrpcTransportTest, InstallSnapshotOnClosedPortReturnsNulloptPromptlyAndNeverThrows) {
+  kvstore::GrpcTransport transport({{2, Addr(FreePorts(1).at(0))}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, std::string(kvstore::kMaxBatchBytes, 'x'), true};
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_NO_THROW(EXPECT_FALSE(transport.InstallSnapshot(2, args).has_value()));
+  EXPECT_NO_THROW(EXPECT_FALSE(transport.InstallSnapshot(7, args).has_value()));  // unknown peer
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+}
+
+TEST(GrpcTransportTest, InstallSnapshotToHungPeerUsesAtLeastTwoSecondsAndNoMore) {
+  int port = 0;
+  int fd = ListenLocal(port);  // handshakes complete in the backlog; nothing ever replies
+  kvstore::GrpcTransport transport({{2, Addr(port)}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, "x", true, 1, 0};
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(transport.InstallSnapshot(2, args).has_value());
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_GE(elapsed, 1800ms) << "deadline must be max(rpc deadline, 2 s), not the 300 ms one";
+  EXPECT_LT(elapsed, 2s + 700ms);
+  close(fd);
+}
+
+// Accepts InstallSnapshot and sleeps `delay` on a done=true chunk before replying.
+class SlowFinalChunkService : public v1::RaftService::Service {
+ public:
+  grpc::Status InstallSnapshot(grpc::ServerContext*, const v1::InstallSnapshotArgs* request,
+                               v1::InstallSnapshotReply* reply) override {
+    if (request->done()) {
+      std::this_thread::sleep_for(2500ms);
+    }
+    reply->set_term(request->term());
+    reply->set_success(true);
+    return grpc::Status::OK;
+  }
+};
+
+class SlowFinalChunkServer {
+ public:
+  SlowFinalChunkServer() {
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&service_);
+    server_ = builder.BuildAndStart();
+  }
+  ~SlowFinalChunkServer() { server_->Shutdown(std::chrono::system_clock::now() + 100ms); }
+  SlowFinalChunkServer(const SlowFinalChunkServer&) = delete;
+  SlowFinalChunkServer& operator=(const SlowFinalChunkServer&) = delete;
+  int port = 0;
+
+ private:
+  SlowFinalChunkService service_;
+  std::unique_ptr<grpc::Server> server_;
+};
+
+TEST(GrpcTransportTest, InstallSnapshotFinalChunkOfALargeSnapshotGetsALongerDeadline) {
+  SlowFinalChunkServer server;
+  kvstore::GrpcTransport transport({{2, Addr(server.port)}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, "x", true, std::uint64_t{64} << 20, 0};
+  auto reply = transport.InstallSnapshot(2, args);
+  EXPECT_TRUE(reply.has_value()) << "a final chunk of a 64 MiB snapshot needs more than 2 s";
+  EXPECT_TRUE(reply.value_or(kvstore::InstallSnapshotReply{0, false}).success);
+}
+
+TEST(GrpcTransportTest, InstallSnapshotFinalChunkOfATinySnapshotKeepsTheTwoSecondDeadline) {
+  SlowFinalChunkServer server;
+  kvstore::GrpcTransport transport({{2, Addr(server.port)}}, 300ms);
+  kvstore::InstallSnapshotArgs args{5, 1, 3, 5, 0, "x", true, 1, 0};
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(transport.InstallSnapshot(2, args).has_value());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s + 400ms);
+}
+
+TEST_F(NodeTest, TransportInstallSnapshotRoundTripPreservesFields) {
+  std::string data = OneKeySnapshot();
+  uint32_t crc = kvstore::Crc32(data);
+  std::size_t half = data.size() / 2;
+  kvstore::GrpcTransport transport({{1, Address()}});
+  kvstore::InstallSnapshotArgs first{5, 2, 3, 5, 0, data.substr(0, half), false, data.size(), crc};
+  auto reply =
+      transport.InstallSnapshot(1, first).value_or(kvstore::InstallSnapshotReply{0, false});
+  EXPECT_EQ(reply.term, 5U);
+  EXPECT_TRUE(reply.success);
+  EXPECT_EQ(server_->Raft().SnapshotIndex(), 0U);  // not done yet
+  kvstore::InstallSnapshotArgs last{5, 2, 3, 5, half, data.substr(half), true, data.size(), crc};
+  reply = transport.InstallSnapshot(1, last).value_or(kvstore::InstallSnapshotReply{0, false});
+  EXPECT_EQ(reply.term, 5U);
+  EXPECT_TRUE(reply.success);
+  // Only an intact snapshot (right total_size and data_crc) with the right index and term installs.
+  EXPECT_TRUE(WaitFor([&] { return server_->Raft().SnapshotIndex() == 3; }));
+  EXPECT_EQ(server_->Raft().CommitIndex(), 3U);
+}
+
+TEST_F(NodeTest, TransportInstallSnapshotOversizedChunkReturnsNullopt) {
+  kvstore::GrpcTransport transport({{1, Address()}});
+  kvstore::InstallSnapshotArgs args{5,     2,
+                                    3,     5,
+                                    0,     std::string(kvstore::kMaxBatchBytes + 1, 'x'),
+                                    false, kvstore::kMaxBatchBytes * 2,
+                                    0};
+  EXPECT_FALSE(transport.InstallSnapshot(1, args).has_value());
+  EXPECT_EQ(server_->Raft().Term(), 0U);
 }
 
 TEST_F(NodeTest, TransportRequestVoteRoundTrip) {
@@ -260,6 +382,39 @@ TEST_F(NodeTest, AppendEntriesAtTheLimitsAccepted) {
   EXPECT_TRUE(status.ok());
   EXPECT_TRUE(reply.success());
   EXPECT_EQ(server_->Raft().LastLogIndex(), kvstore::kMaxAppendEntries);
+}
+
+TEST_F(NodeTest, InstallSnapshotFromUnknownLeaderRejected) {
+  auto args = SnapshotChunk(9);
+  args.set_data("x");
+  args.set_total_size(1);
+  args.set_done(true);
+  v1::InstallSnapshotReply reply;
+  auto status = Rpc(Address(), &v1::RaftService::Stub::InstallSnapshot, args, &reply);
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(server_->Raft().Term(), 0U);
+}
+
+TEST_F(NodeTest, InstallSnapshotOversizedChunkRejected) {
+  auto args = SnapshotChunk(2);
+  args.set_data(std::string(kvstore::kMaxBatchBytes + 1, 'x'));
+  args.set_total_size(kvstore::kMaxBatchBytes * 2);
+  v1::InstallSnapshotReply reply;
+  auto status = Rpc(Address(), &v1::RaftService::Stub::InstallSnapshot, args, &reply);
+  EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(server_->Raft().Term(), 0U);
+}
+
+TEST_F(NodeTest, InstallSnapshotChunkAtTheLimitAccepted) {
+  auto args = SnapshotChunk(2);
+  args.set_data(std::string(kvstore::kMaxBatchBytes, 'x'));
+  args.set_total_size(kvstore::kMaxBatchBytes * 2);
+  v1::InstallSnapshotReply reply;
+  auto status = Rpc(Address(), &v1::RaftService::Stub::InstallSnapshot, args, &reply);
+  EXPECT_TRUE(status.ok());
+  EXPECT_TRUE(reply.success());
+  EXPECT_EQ(reply.term(), 5U);
+  EXPECT_EQ(server_->Raft().Term(), 5U);
 }
 
 // ---- (C) single node ----

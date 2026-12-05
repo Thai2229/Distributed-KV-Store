@@ -34,7 +34,13 @@ std::uint64_t GetLe(std::string_view data, std::size_t off, int bytes) {
 
 void KvStore::Put(std::string key, std::string value) {
   std::unique_lock lock(mutex_);
-  map_[std::move(key)] = std::move(value);
+  auto [it, inserted] = map_.try_emplace(std::move(key));
+  if (inserted) {
+    approx_bytes_ += it->first.size();
+  }
+  approx_bytes_ += value.size();
+  approx_bytes_ -= it->second.size();
+  it->second = std::move(value);
 }
 
 std::optional<std::string> KvStore::Get(const std::string& key) const {
@@ -48,7 +54,13 @@ std::optional<std::string> KvStore::Get(const std::string& key) const {
 
 bool KvStore::Delete(const std::string& key) {
   std::unique_lock lock(mutex_);
-  return map_.erase(key) > 0;
+  auto it = map_.find(key);
+  if (it == map_.end()) {
+    return false;
+  }
+  approx_bytes_ -= it->first.size() + it->second.size();
+  map_.erase(it);
+  return true;
 }
 
 std::size_t KvStore::Size() const {
@@ -56,8 +68,16 @@ std::size_t KvStore::Size() const {
   return map_.size();
 }
 
+std::uint64_t KvStore::ApproxBytes() const {
+  std::shared_lock lock(mutex_);
+  return approx_bytes_;
+}
+
 std::string KvStore::Serialize() const {
   std::shared_lock lock(mutex_);
+  if (map_.size() > kMaxSnapshotEntries || approx_bytes_ > kMaxSnapshotBytes) {
+    throw std::runtime_error("store too large to snapshot");
+  }
   std::vector<const std::pair<const std::string, std::string>*> entries;
   entries.reserve(map_.size());
   std::size_t total = 8;
@@ -113,8 +133,13 @@ void KvStore::Restore(std::string_view data) {
   if (off != data.size()) {
     throw std::runtime_error("snapshot trailing bytes");
   }
+  std::uint64_t bytes = 0;
+  for (const auto& kv : parsed) {
+    bytes += kv.first.size() + kv.second.size();
+  }
   std::unique_lock lock(mutex_);
   map_.swap(parsed);
+  approx_bytes_ = bytes;
 }
 
 }  // namespace kvstore

@@ -127,6 +127,16 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     cv.notify_all();
   }
 
+  // A snapshot covers every index up to `index`: wake the waiters at once (their entry may be
+  // gone).
+  void Installed(uint64_t index) {
+    {
+      std::lock_guard lock(mutex);
+      last_applied = std::max(last_applied, index);
+    }
+    cv.notify_all();
+  }
+
   std::string LeaderAddress() {
     auto leader = node->LeaderId();
     if (!leader.has_value() || !config.peers.contains(*leader)) {
@@ -200,6 +210,20 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     reply->set_term(result.term);
     reply->set_success(result.success);
     reply->set_conflict_index(result.conflict_index);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status InstallSnapshot(grpc::ServerContext*, const v1::InstallSnapshotArgs* request,
+                               v1::InstallSnapshotReply* reply) override {
+    if (!config.peers.contains(request->leader_id()) || request->data().size() > kMaxBatchBytes) {
+      return {grpc::StatusCode::INVALID_ARGUMENT, "bad InstallSnapshot"};
+    }
+    auto result = node->HandleInstallSnapshot(
+        {request->term(), request->leader_id(), request->last_included_index(),
+         request->last_included_term(), request->offset(), request->data(), request->done(),
+         request->total_size(), request->data_crc()});
+    reply->set_term(result.term);
+    reply->set_success(result.success);
     return grpc::Status::OK;
   }
 
@@ -326,7 +350,11 @@ void KvServer::Start() {
   impl.node = std::make_unique<RaftNode>(
       impl.config.id, peer_ids, *impl.transport, impl.config.data_dir / "raft_state",
       impl.config.raft,
-      [&impl](uint64_t index, const std::string& command) { impl.Apply(index, command); });
+      [&impl](uint64_t index, const std::string& command) { impl.Apply(index, command); },
+      SnapshotHooks{[&impl] { return impl.store.Serialize(); },
+                    [&impl](std::string_view data) { impl.store.Restore(data); },
+                    [&impl] { return impl.store.ApproxBytes(); },
+                    [&impl](uint64_t index) { impl.Installed(index); }});
 
   grpc::ServerBuilder builder;
   // No TLS/auth yet: plaintext listener.

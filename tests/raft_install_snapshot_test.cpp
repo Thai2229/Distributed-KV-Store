@@ -985,6 +985,77 @@ TEST_F(RaftInstallTest, ThrowingRestoreRepliesFalseLeavesTheNodeUntouchedAndAllo
   EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"5", "9"}));
 }
 
+// Runs in a death-test child: today the failed file write terminates the process.
+class RaftInstallWriteFailureTest : public RaftInstallTest {
+ protected:
+  void Scenario() {
+    fs::path state = dir_ / "n";
+    CraftState(state, 3);
+    kvstore::WriteSnapshotFile(SnapPath(state), 5, 2, "5");
+    CraftLog(state, 5, {{3, "e6"}, {3, "e7"}});
+    Machine machine;
+    auto node = Open(state, machine);
+    node->Start();
+    ASSERT_EQ(machine.Count(), 5U);
+    ASSERT_EQ(node->CommitIndex(), 5U);
+    const std::string whole = SnapData(9, 8);
+    fs::path tmp = SnapPath(state).string() + ".tmp";
+    fs::create_directory(tmp);  // the snapshot file write cannot succeed
+    ASSERT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 9, whole, 0, 4)).success);
+    EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 2, 9, whole, 4, whole.size() - 4)).success);
+    EXPECT_EQ(machine.Count(), 5U);  // the in-memory store matches the durable state
+    EXPECT_EQ(node->CommitIndex(), 5U);
+    EXPECT_EQ(node->SnapshotIndex(), 5U);
+    EXPECT_EQ(ReadSnap(state).last_index, 5U);
+    // last_applied is still 5: the next committed entries are 6 and 7, applied exactly once
+    AppendEntriesArgs append{3, 2, 5, 2, {{3, "e6"}, {3, "e7"}}, 7};
+    EXPECT_TRUE(node->HandleAppendEntries(append).success);
+    EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 2; }));
+    EXPECT_EQ(machine.Log(), (Applied{{6, "e6"}, {7, "e7"}}));
+    fs::remove(tmp);
+    EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 9, whole, 0, 4)).success);
+    EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 9, whole, 4, whole.size() - 4)).success);
+    EXPECT_EQ(machine.Count(), 9U);
+    EXPECT_EQ(node->CommitIndex(), 9U);
+    EXPECT_EQ(node->SnapshotIndex(), 9U);
+    EXPECT_EQ(ReadSnap(state).last_index, 9U);
+  }
+};
+
+TEST_F(RaftInstallWriteFailureTest, FailedSnapshotFileWriteRepliesFalseAndKeepsStateAndStore) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        Scenario();
+        _exit(static_cast<int>(HasFailure()));
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(RaftInstallTest, WrongCrcOnTheFinalChunkIsRejectedThenAFreshTransferInstalls) {
+  Machine machine;
+  auto node = Fresh("n", machine);
+  node->Start();
+  const std::string whole = SnapData(7, 20);
+  auto bad = [&](std::size_t offset, std::size_t len) {
+    InstallSnapshotArgs args = Part(3, 2, 8, whole, offset, len);
+    args.data_crc ^= 0x1U;
+    return args;
+  };
+  EXPECT_TRUE(node->HandleInstallSnapshot(bad(0, 10)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(bad(10, 10)).success);
+  EXPECT_FALSE(node->HandleInstallSnapshot(bad(20, whole.size() - 20)).success);
+  EXPECT_TRUE(machine.Restored().empty());
+  EXPECT_EQ(node->CommitIndex(), 0U);
+  // the incoming state is gone: a continuation has nothing to attach to
+  EXPECT_FALSE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 10, 10)).success);
+  // and a fresh transfer from offset 0 is accepted at once and installs
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 0, 10)).success);
+  EXPECT_TRUE(node->HandleInstallSnapshot(Part(3, 2, 8, whole, 10, whole.size() - 10)).success);
+  EXPECT_EQ(machine.Restored(), (std::vector<std::string>{whole}));
+  EXPECT_EQ(node->SnapshotIndex(), 8U);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Forged input
 

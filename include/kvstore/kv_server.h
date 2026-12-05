@@ -39,7 +39,17 @@ struct ServerConfig {
 //  - A follower answers NOT_LEADER with the leader's address when known.
 //  - Known limitations of this step: without TLS/peer authentication a peer can force any term
 //    (e.g. UINT64_MAX bricks the cluster until its raft_state is deleted); appends cost one fsync
-//    per entry under the Raft lock; the log has no compaction.
+//    per entry under the Raft lock.
+//  - Anyone who claims a peer id can replace the whole state machine and the commit index with an
+//    InstallSnapshot (no authentication).
+//  - Snapshot memory: a leader needs about 2x the store size transiently during Serialize; a
+//    follower about 3x during an install (incoming buffer, restored copy, copy of the old state).
+//  - Compaction stalls applies for the duration of Serialize plus the file write (seconds at
+//    hundreds of MiB), so size the store accordingly.
+//  - A store over 256 MiB or 4M entries never compacts and the log grows (a line on stderr says
+//  so).
+//  - Log compaction is configurable (RaftConfig::snapshot_threshold, 0 = off). A Put covered by an
+//    installed snapshot is never answered OK: it times out (TIMEOUT) or fails with UNAVAILABLE.
 //  - Put/Get/Delete beyond kMaxConcurrentClientRequests in flight fail fast with UNAVAILABLE.
 //  - Invalid input (key empty or > kMaxKeyBytes, value > kMaxValueBytes) is INVALID_ARGUMENT
 //    before touching Raft.
