@@ -6,7 +6,6 @@ from typing import Any
 
 import grpc
 import pytest
-
 from kvclient import KvClient, KvError
 from kvclient.client import kv_pb2, kv_pb2_grpc
 
@@ -27,28 +26,28 @@ class Fake(kv_pb2_grpc.KvServiceServicer):  # type: ignore[misc]
             return None
         return self.handler(request)
 
-    def Put(self, request: Any, context: Any) -> Any:  # noqa: N802
+    def Put(self, request: Any, context: Any) -> Any:
         scripted = self._scripted(request)
         if scripted is not None:
             return scripted
         self.data[request.key] = request.value
         return kv_pb2.PutResponse(code=kv_pb2.OK)
 
-    def Get(self, request: Any, context: Any) -> Any:  # noqa: N802
+    def Get(self, request: Any, context: Any) -> Any:
         scripted = self._scripted(request)
         if scripted is not None:
             return scripted
         value = self.data.get(request.key)
         return kv_pb2.GetResponse(code=kv_pb2.OK, found=value is not None, value=value or b"")
 
-    def Delete(self, request: Any, context: Any) -> Any:  # noqa: N802
+    def Delete(self, request: Any, context: Any) -> Any:
         scripted = self._scripted(request)
         if scripted is not None:
             return scripted
         existed = self.data.pop(request.key, None) is not None
         return kv_pb2.DeleteResponse(code=kv_pb2.OK, existed=existed)
 
-    def Status(self, request: Any, context: Any) -> Any:  # noqa: N802
+    def Status(self, request: Any, context: Any) -> Any:
         return kv_pb2.StatusResponse(code=kv_pb2.OK, node_id=7, role="leader", term=3, leader_id=7)
 
 

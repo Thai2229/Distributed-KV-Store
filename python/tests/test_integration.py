@@ -7,7 +7,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-
 from kvclient import KvClient, KvError
 
 BUILD = os.environ.get("KV_BUILD_DIR")

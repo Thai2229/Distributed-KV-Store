@@ -1,9 +1,8 @@
 from typing import Any
 
 import pytest
-from test_client import closed_port, start  # noqa: F401  (start is a fixture)
-
 from kvclient.__main__ import main
+from test_client import closed_port, start  # noqa: F401  (start is a fixture)
 
 
 def test_exit_codes(start: Any, capsys: Any) -> None:  # noqa: F811
