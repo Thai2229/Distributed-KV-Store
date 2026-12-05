@@ -1,5 +1,6 @@
 #include "kvstore/kv_client.h"
 
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "cluster_fixture.h"
+#include "kv.grpc.pb.h"
 #include "kvstore/kv_server.h"
 
 using namespace std::chrono_literals;
@@ -45,6 +47,7 @@ TEST_F(KvClientTest, PutGetDeleteRoundTrip) {
   auto put = client.Put("k", "v");
   ASSERT_TRUE(put.ok) << put.error;
   EXPECT_TRUE(put.error.empty());
+  EXPECT_FALSE(put.retried);
   auto get = client.Get("k");
   ASSERT_TRUE(get.ok) << get.error;
   EXPECT_TRUE(get.found);
@@ -89,7 +92,19 @@ TEST_F(KvClientTest, DeadEndpointFirstStillWorks) {
   KvClient client({dead, cluster_->Address(0), cluster_->Address(1), cluster_->Address(2)}, 500ms);
   auto put = client.Put("k", "v");
   ASSERT_TRUE(put.ok) << put.error;
+  EXPECT_FALSE(put.retried);  // connection refused: the request never reached a server
   EXPECT_EQ(client.Get("k").value, "v");
+}
+
+TEST_F(KvClientTest, HungEndpointFirstMarksRetried) {
+  int port = 0;
+  int hung = ListenLocal(port);  // accepts TCP, never replies
+  KvClient client({Addr(port), cluster_->Address(0), cluster_->Address(1), cluster_->Address(2)},
+                  300ms);
+  auto put = client.Put("k", "v");
+  close(hung);
+  ASSERT_TRUE(put.ok) << put.error;
+  EXPECT_TRUE(put.retried);
 }
 
 TEST_F(KvClientTest, SurvivesLeaderFailover) {
@@ -173,6 +188,52 @@ TEST_F(KvClientTest, SharedClientAcrossThreads) {
       EXPECT_TRUE(get.ok && get.found && get.value == "v" + key) << key << ": " << get.error;
     }
   }
+}
+
+// Every Get answers NOT_LEADER pointing at the other node.
+class RedirectService : public kvstore::v1::KvService::Service {
+ public:
+  explicit RedirectService(std::atomic<int>& calls) : calls_(calls) {}
+  std::string other;
+
+  grpc::Status Get(grpc::ServerContext*, const kvstore::v1::GetRequest*,
+                   kvstore::v1::GetResponse* resp) override {
+    ++calls_;
+    resp->set_code(kvstore::v1::NOT_LEADER);
+    resp->set_leader_address(other);
+    return grpc::Status::OK;
+  }
+
+ private:
+  std::atomic<int>& calls_;
+};
+
+TEST(KvClientRedirectTest, MutualRedirectsBackOffInsteadOfHotLooping) {
+  auto ports = FreePorts(2);
+  std::string a = Addr(ports.at(0));
+  std::string b = Addr(ports.at(1));
+  std::atomic<int> calls{0};
+  RedirectService svc_a(calls);
+  RedirectService svc_b(calls);
+  svc_a.other = b;
+  svc_b.other = a;
+  grpc::ServerBuilder builder_a;
+  builder_a.AddListeningPort(a, grpc::InsecureServerCredentials()).RegisterService(&svc_a);
+  grpc::ServerBuilder builder_b;
+  builder_b.AddListeningPort(b, grpc::InsecureServerCredentials()).RegisterService(&svc_b);
+  auto server_a = builder_a.BuildAndStart();
+  auto server_b = builder_b.BuildAndStart();
+  ASSERT_TRUE(server_a && server_b);
+
+  KvClient client({a, b}, 500ms, 1000ms);
+  auto start = std::chrono::steady_clock::now();
+  auto get = client.Get("k");
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_FALSE(get.ok);
+  EXPECT_LT(elapsed, 1500ms);
+  EXPECT_LT(calls.load(), 100);
+  server_a->Shutdown();
+  server_b->Shutdown();
 }
 
 }  // namespace

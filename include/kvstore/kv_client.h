@@ -20,6 +20,8 @@ class KvClient {
     bool found = false;    // Get
     std::string value;     // Get
     bool existed = false;  // Delete
+    // An attempt that may have been applied (TIMEOUT/UNAVAILABLE/deadline) was followed by another.
+    bool retried = false;
   };
 
   struct StatusInfo {

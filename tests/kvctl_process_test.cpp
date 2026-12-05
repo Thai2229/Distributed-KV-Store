@@ -158,6 +158,49 @@ TEST_F(KvctlTest, BenchPrintsSixFields) {
   EXPECT_NE(bench.out.find("errors=0"), std::string::npos) << bench.out;
 }
 
+TEST_F(KvctlTest, BenchWithErrorsExits1ButPrintsResult) {
+  std::string dead = "127.0.0.1:" + std::to_string(FreePorts(1).at(0));
+  auto bench =
+      RunCtl({"--endpoints", dead, "--timeout-ms", "200", "bench", "--ops", "4", "--threads", "2"});
+  EXPECT_EQ(bench.exit_code, 1);
+  EXPECT_NE(bench.out.find("errors=4"), std::string::npos) << bench.out;
+  EXPECT_FALSE(bench.err.empty());
+}
+
+TEST_F(KvctlTest, HelpPrintsUsageToStdoutAndExits0) {
+  auto help = RunCtl({"--help"});
+  EXPECT_EQ(help.exit_code, 0);
+  EXPECT_NE(help.out.find("usage"), std::string::npos) << help.out;
+}
+
+TEST_F(KvctlTest, DoubleDashEndsFlagParsing) {
+  auto get = Ctl({"--", "get", "ready"});
+  EXPECT_EQ(get.exit_code, 0) << get.err;
+  EXPECT_EQ(get.out, "1\n");
+}
+
+TEST_F(KvctlTest, StatusMixedEndpointsReportsDeadOnStderr) {
+  std::string dead = "127.0.0.1:" + std::to_string(FreePorts(1).at(0));
+  auto status = RunCtl({"--endpoints", addr_ + "," + dead, "--timeout-ms", "300", "status"});
+  EXPECT_EQ(status.exit_code, 0) << status.err;
+  EXPECT_NE(status.out.find(addr_), std::string::npos) << status.out;
+  EXPECT_EQ(status.out.find(dead), std::string::npos) << status.out;
+  EXPECT_NE(status.err.find(dead), std::string::npos) << status.err;
+}
+
+TEST_F(KvctlTest, DeleteAfterHungEndpointIsDeletedOrPossiblyDeleted) {
+  ASSERT_EQ(Ctl({"put", "h", "v"}).exit_code, 0);
+  int port = 0;
+  int hung = ListenLocal(port);
+  auto del = RunCtl({"--endpoints", "127.0.0.1:" + std::to_string(port) + "," + addr_,
+                     "--timeout-ms", "300", "delete", "h"});
+  close(hung);
+  EXPECT_EQ(del.exit_code, 0) << del.err;
+  EXPECT_TRUE(del.out == "deleted\n" ||
+              del.out == "not found (possibly deleted by an earlier attempt)\n")
+      << del.out;
+}
+
 TEST_F(KvctlTest, UsageErrorsExit2) {
   EXPECT_EQ(Ctl({}).exit_code, 2);
   EXPECT_EQ(Ctl({"frobnicate"}).exit_code, 2);

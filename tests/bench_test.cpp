@@ -6,6 +6,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -122,6 +123,20 @@ TEST_F(BenchTest, ErrorsAreCountedNotThrown) {
   auto result = RunBench(dead, config);
   EXPECT_EQ(result.ops, 4U);
   EXPECT_EQ(result.errors, 4U);
+  EXPECT_DOUBLE_EQ(result.p50_us, 0);  // percentiles cover successful ops only
+  EXPECT_DOUBLE_EQ(result.p99_us, 0);
+}
+
+TEST_F(BenchTest, InvalidConfigThrows) {
+  BenchConfig no_threads;
+  no_threads.threads = 0;
+  BenchConfig no_keys;
+  no_keys.key_space = 0;
+  BenchConfig no_ops;
+  no_ops.ops = 0;
+  for (const auto& config : {no_threads, no_keys, no_ops}) {
+    EXPECT_THROW(RunBench(*client_, config), std::invalid_argument);
+  }
 }
 
 }  // namespace
