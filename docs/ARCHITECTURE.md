@@ -7,7 +7,7 @@ kvctl / KvClient
       |  gRPC (KvService: Put, Get, Delete, Status)
    KvServer ---- RaftNode ---- GrpcTransport ---- other nodes (RaftService)
       |              |
-   KvStore      Wal x 2 (term and vote, log)
+   KvStore      Wal x 2 (term and vote, log) + snapshot file
 ```
 
 Each node runs one gRPC server that hosts both services. Clients may call any node. A follower answers NOT_LEADER with the leader's address, and `KvClient` follows it.
@@ -16,7 +16,9 @@ Each node runs one gRPC server that hosts both services. Clients may call any no
 
 `Wal` writes records as `[u32 length][u32 crc32][payload]` and calls `fdatasync` before returning. On open it replays the file and truncates a torn final record. A failed append is rolled back, records over 64 MiB are refused, and the file is opened with `O_NOFOLLOW` and mode 0600.
 
-`RaftNode` uses two WALs. One holds the current term and vote and is written before any reply that depends on them. The other holds the log as tagged records: append an entry, or truncate to length N.
+`RaftNode` uses two WALs. One holds the current term and vote and is written before any reply that depends on them. The other holds the log as tagged records: append an entry, truncate to an absolute index, or a base record that says which index the log starts at after compaction. `Wal::Rewrite` replaces a file atomically (temp file, fdatasync, rename, directory fsync).
+
+A snapshot is a separate file, `raft_state.snap`: a header (magic, version, last index and term, length), the serialized store, and a CRC32 over both. It is written atomically and capped at 256 MiB. On start the node loads it and replays only the log after it. A snapshot that is present but corrupt, or that disagrees with the term file, stops the node from starting.
 
 ## Raft
 
@@ -26,6 +28,9 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 - **Replication.** The leader tracks `next_index` and `match_index` per follower. On a mismatch the follower returns `conflict_index`, the first index of its own conflicting term, so the leader backs off by a term instead of one entry. Batches are capped at 1 MiB, with at least one entry per batch.
 - **Commit.** The leader advances the commit index only for entries of its current term that a majority holds. An applier thread feeds committed entries to the state machine in order.
 - **Reads.** `ReadIndex` records the commit index, waits for a heartbeat round that started after the call to be acknowledged by a majority, then waits for the applier to reach that index. A minimum gap between rounds stops many concurrent readers from causing a heartbeat storm. A new leader proposes one no-op per term so it has something committed in its term.
+- **Pre-vote.** A timer-fired node first asks for pre-votes at term+1 and starts a real election only if a majority would grant it. A pre-vote changes no state. Leaders, and nodes that heard from a leader within the minimum election timeout, refuse it, so a restarted or partitioned node does not push the term up and depose a healthy leader.
+- **Compaction.** The applier thread takes a snapshot once enough entries have been applied since the last one (at least the threshold, and at least the store's approximate byte size divided by 4096), then rewrites the log from the snapshot index. Log indexes stay absolute. A failed snapshot is logged to stderr and retried later.
+- **InstallSnapshot.** When a follower is behind the compacted log, a per-peer leader thread streams the snapshot in chunks of up to 1 MiB, with exponential backoff up to 2 s. The follower checks every field, tracks the CRC chunk by chunk, installs on its applier thread, and rolls back if it cannot persist the result. The transfer deadline grows with snapshot size.
 - **Input checks.** `HandleAppendEntries` rejects stale terms and malformed entries before it changes anything, bounds-checks `prev_log_index`, and refuses to overwrite entries at or below the commit index.
 
 ## Concurrency rules
@@ -43,8 +48,8 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 
 ## Testing
 
-Raft tests run on a fake network that can drop, delay and partition. The suite was also run under ASan, UBSan and (for non-gRPC tests) TSan, and repeated with every core loaded. Fuzz runs sent about 657,000 malformed AppendEntries messages and checked that the commit index never passed the log and committed entries never changed.
+Snapshot tests cover each crash window of a compaction and install, and `scripts/chaos.py` kills and restarts real processes across a compaction. Raft tests run on a fake network that can drop, delay and partition. The suite was also run under ASan, UBSan and (for non-gRPC tests) TSan, and repeated with every core loaded. Fuzz runs sent about 657,000 malformed AppendEntries messages and checked that the commit index never passed the log and committed entries never changed.
 
 ## Not done
 
-Snapshots and log compaction, membership changes, TLS and authentication, a persisted commit index, group commit in the WAL, and metrics.
+Membership changes, TLS and authentication, a persisted commit index, group commit in the WAL, and metrics.

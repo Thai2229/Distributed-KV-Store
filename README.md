@@ -15,7 +15,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 142 tests cover the store, WAL crash recovery, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
+The 334 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
 
 ## Run a 3-node cluster
 
@@ -28,6 +28,8 @@ docker compose down      # add -v to delete the data volumes
 ```
 
 I ran this on Docker Desktop for Windows: the nodes elected a leader, a write through a follower worked, and after `docker compose stop` on the leader a new leader took over with no data lost. The restarted node caught up.
+
+Each node compacts its log into a snapshot every 10000 applied entries by default. `--snapshot-threshold N` changes that, and 0 turns it off.
 
 Without Docker, start `kvserver` three times, for example `kvserver --id 1 --listen 127.0.0.1:50051 --data-dir /tmp/kv1 --peers 2=127.0.0.1:50052,3=127.0.0.1:50053`, then point `kvctl --endpoints ...` at all three.
 
@@ -48,12 +50,13 @@ ops=2000 errors=0 seconds=1.10665 ops_per_sec=1807.25 p50_us=4053.09 p99_us=8332
 
 Every write waits for an fsync on a majority, so this is bounded by disk latency. Treat it as a rough figure.
 
-`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again.
+`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart.
 
 ## Known limits
 
 - No TLS or peer authentication.
-- No snapshots or log compaction, so the log and restart time grow without bound.
+- Compaction pauses applies and reads while a snapshot is written (seconds at hundreds of MiB), and a follower needs about 3x the store size in memory to install one. A store over 256 MiB or 4M entries never compacts, so its log grows.
+- Because there is no peer authentication, a client that claims a peer id can replace a node's whole state with an InstallSnapshot.
 - The commit index is not persisted, and membership is fixed at startup.
 - Pre-vote stops a restarted or partitioned honest node from disrupting a healthy leader. It does not stop a malicious peer: a forged real vote can still depose a leader or push a node to the maximum term. During a rolling upgrade, an old node treats a pre-vote as a real vote, so upgrade all nodes together.
 

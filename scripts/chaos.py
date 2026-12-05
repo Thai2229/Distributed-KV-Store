@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash."""
+"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash, snapshot catch-up."""
 import argparse
 import re
 import shutil
@@ -34,8 +34,8 @@ def free_ports(n: int) -> list[int]:
 
 
 class Cluster:
-    def __init__(self, build: Path, root: Path) -> None:
-        self.build, self.root = build, root
+    def __init__(self, build: Path, root: Path, snapshot_threshold: int = 0) -> None:
+        self.build, self.root, self.snap_at = build, root, snapshot_threshold
         self.ports = dict(zip((1, 2, 3), free_ports(3)))
 
     def ep(self, *ids: int) -> str:
@@ -44,9 +44,10 @@ class Cluster:
     def start(self, i: int) -> None:
         peers = ",".join(f"{j}=127.0.0.1:{p}" for j, p in self.ports.items() if j != i)
         log = open(self.root / f"node{i}.log", "ab")
+        extra = ["--snapshot-threshold", str(self.snap_at)] if self.snap_at else []
         procs[i] = subprocess.Popen(
             [str(self.build / "kvserver"), "--id", str(i), "--listen", f"127.0.0.1:{self.ports[i]}",
-             "--data-dir", str(self.root / f"data{i}"), "--peers", peers],
+             "--data-dir", str(self.root / f"data{i}"), "--peers", peers, *extra],
             stdout=log, stderr=log)
 
     def kill(self, i: int) -> None:
@@ -120,6 +121,53 @@ def run(c: Cluster, n: int) -> None:
     check("5b keys durable after full crash", c.wait(15, lambda: c.readable(c.ep(), data)))
 
 
+def snap_mtime(c: Cluster, i: int) -> int:
+    f = c.root / f"data{i}" / "raft_state.snap"
+    return f.stat().st_mtime_ns if f.exists() else 0
+
+
+def snapshot_phase(c: Cluster, n: int) -> None:
+    """Fresh cluster with a small snapshot threshold: compaction, then follower catch-up by snapshot."""
+    for p in procs.values():
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    for i in c.ports:
+        c.start(i)
+    lead = c.wait(15, lambda: c.leader(c.ep()))
+    if not check("6a snapshot cluster leader elected", bool(lead), f"(node {lead})"):
+        return
+    data = {f"snap-{i}": f"value-{i}" for i in range(n)}
+    ok = all(c.ctl(c.ep(), "put", k, v)[0] == 0 for k, v in data.items())
+    if not check(f"6b wrote {n} keys", ok):
+        return
+    before = c.wait(10, lambda: snap_mtime(c, lead))
+    if not check("6c leader wrote raft_state.snap", bool(before)):
+        return
+
+    follower = next(i for i in c.ports if i != lead)
+    others = [i for i in c.ports if i != follower]
+    c.kill(follower)
+    more = {f"snap-more-{i}": f"v-{i}" for i in range(n)}
+    ok = all(c.wait(10, lambda k=k, v=v: c.ctl(c.ep(*others), "put", k, v)[0] == 0) for k, v in more.items())
+    if not check(f"7a wrote {n} more keys with node {follower} down", ok):
+        return
+    data.update(more)
+    check("7b leader snapshot advanced past follower", c.wait(10, lambda: snap_mtime(c, lead) > before))
+
+    c.start(follower)
+    check("8a lagging follower serves all keys alone", c.wait(30, lambda: c.readable(c.ep(follower), data)))
+
+    for i in c.ports:
+        c.kill(i)
+    for i in c.ports:
+        c.start(i)
+    check("9a leader after full restart", bool(c.wait(15, lambda: c.leader(c.ep()))))
+    check("9b all keys durable after full crash", c.wait(15, lambda: c.readable(c.ep(), data)))
+    check("9c write after full restart", c.wait(10, lambda: c.ctl(c.ep(), "put", "snap-final", "v")[0] == 0)
+          and c.ctl(c.ep(), "get", "snap-final") == (0, "v"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-dir", type=Path, required=True, help="dir containing kvserver and kvctl")
@@ -130,7 +178,10 @@ def main() -> int:
             ap.error(f"{a.build_dir / b} not found")
     root = Path(tempfile.mkdtemp(prefix="kv-chaos-"))
     try:
-        run(Cluster(a.build_dir.resolve(), root), a.keys)
+        build = a.build_dir.resolve()
+        run(Cluster(build, root), a.keys)
+        (root / "snap").mkdir()
+        snapshot_phase(Cluster(build, root / "snap", 20), 200)
     except KeyboardInterrupt:
         check("interrupted", False)
     except Exception as e:  # fail loudly but still clean up
