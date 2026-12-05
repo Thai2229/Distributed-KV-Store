@@ -186,9 +186,7 @@ TEST_F(KvSnapshotMalformed, TrailingByte) {
   ExpectRejectedAndIntact(src.Serialize() + "x");
 }
 
-TEST_F(KvSnapshotMalformed, TrailingBytesAfterEmpty) {
-  ExpectRejectedAndIntact(U64(0) + "x");
-}
+TEST_F(KvSnapshotMalformed, TrailingBytesAfterEmpty) { ExpectRejectedAndIntact(U64(0) + "x"); }
 
 TEST_F(KvSnapshotMalformed, EmptyInput) { ExpectRejectedAndIntact(""); }
 
@@ -288,10 +286,9 @@ TEST(KvSnapshot, ConcurrentRestoreIsAtomicForReaders) {
   std::atomic<int> torn{0};
   std::thread reader([&] {
     while (!stop.load()) {
-      auto x = s.Get("a0");
-      auto y = s.Get("b0");
-      // Single Gets cannot be torn, but the size must always be exactly 200.
-      if (s.Size() != 200u || (x.has_value() && y.has_value())) {
+      // A point-in-time view is always exactly one of the two snapshots, never a mix.
+      std::string view = s.Serialize();
+      if (view != sa && view != sb) {
         ++torn;
       }
     }
