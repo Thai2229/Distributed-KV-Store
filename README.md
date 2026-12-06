@@ -15,7 +15,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 334 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
+The 387 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
 
 ## Run a 3-node cluster
 
@@ -59,7 +59,7 @@ kvctl --shards "$S" get greeting
 kvctl --shards "$S" status
 ```
 
-`--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. `bench` also accepts `--shards`.
+`--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
 
 Limits:
 

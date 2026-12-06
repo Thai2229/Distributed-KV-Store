@@ -94,6 +94,7 @@ TEST_F(KvctlTest, StatusPrintsEndpointAndLeader) {
   EXPECT_EQ(status.exit_code, 0) << status.err;
   EXPECT_NE(status.out.find(addr_), std::string::npos) << status.out;
   EXPECT_NE(status.out.find("leader"), std::string::npos) << status.out;
+  EXPECT_NE(status.out.find("shard=0/1"), std::string::npos) << status.out;
 }
 
 TEST_F(KvctlTest, BenchPrintsSixFields) {
@@ -210,7 +211,7 @@ class KvctlShardsTest : public ::testing::Test {
     return RunCtl(args);
   }
   static CtlResult Direct(int shard, std::vector<std::string> args) {
-    args.insert(args.begin(), {"--endpoints", procs_->Addr(shard, 0), "--timeout-ms", "100"});
+    args.insert(args.begin(), {"--endpoints", procs_->Addr(shard, 0), "--timeout-ms", "1000"});
     return RunCtl(args);
   }
   static std::string KeyOf(uint32_t shard, const std::string& prefix) {
@@ -237,7 +238,9 @@ TEST_F(KvctlShardsTest, PutGetDeleteRouteToTheOwningShard) {
     EXPECT_EQ(get.out, "val\n");
     // Only the owner holds it: the owner serves it, the other shard refuses (WRONG_SHARD).
     EXPECT_EQ(Direct(static_cast<int>(shard), {"get", key}).out, "val\n");
-    EXPECT_EQ(Direct(static_cast<int>(1 - shard), {"get", key}).exit_code, 1);
+    auto other = Direct(static_cast<int>(1 - shard), {"get", key});
+    EXPECT_EQ(other.exit_code, 1);
+    EXPECT_NE(other.err.find("wrong shard"), std::string::npos) << other.err;
     auto del = Ctl({"delete", key});
     EXPECT_EQ(del.exit_code, 0) << del.err;
     EXPECT_EQ(del.out, "deleted\n");
@@ -259,6 +262,18 @@ TEST_F(KvctlShardsTest, StatusPrintsOneBlockPerShardPrefixedWithShardN) {
   EXPECT_LT(s0, a0);
   EXPECT_LT(a0, s1);
   EXPECT_LT(s1, a1);
+  EXPECT_NE(status.out.find("shard=0/2"), std::string::npos) << status.out;
+  EXPECT_NE(status.out.find("shard=1/2"), std::string::npos) << status.out;
+}
+
+TEST_F(KvctlShardsTest, StatusExits1WhenAShardHasNoReachableNode) {
+  auto ports = FreePorts(1);
+  std::string spec = "0=" + procs_->Addr(0, 0) + ";1=127.0.0.1:" + std::to_string(ports.at(0));
+  auto status = RunCtl({"--shards", spec, "--timeout-ms", "300", "status"});
+  EXPECT_EQ(status.exit_code, 1) << status.out;
+  EXPECT_NE(status.out.find(procs_->Addr(0, 0)), std::string::npos) << status.out;
+  EXPECT_NE(status.out.find("shard=0/2"), std::string::npos) << status.out;
+  EXPECT_NE(status.err.find(std::to_string(ports.at(0))), std::string::npos) << status.err;
 }
 
 TEST_F(KvctlShardsTest, BenchAcceptsShardsAndEveryShardGetsWrites) {

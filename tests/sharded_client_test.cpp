@@ -23,9 +23,6 @@ using kvstore::ShardMap;
 
 namespace {
 
-// Raw value of the planned proto Code WRONG_SHARD (step 2); the enum does not exist on main yet.
-constexpr int kWrongShard = 5;
-
 // In-memory fake of one shard's server. Records every key it receives per operation.
 class FakeKv : public v1::KvService::Service {
  public:
@@ -93,9 +90,7 @@ class FakeKv : public v1::KvService::Service {
       return true;
     }
     if (wrong_shard) {
-      // Set the raw enum number through reflection: v1::Code has no WRONG_SHARD on main yet.
-      const auto* field = resp->GetDescriptor()->FindFieldByName("code");
-      resp->GetReflection()->SetEnumValue(resp, field, kWrongShard);
+      resp->set_code(v1::WRONG_SHARD);
       return true;
     }
     return false;

@@ -164,8 +164,7 @@ class ShardProcesses {
       if (pids_.at(i) > 0 && waitpid(pids_.at(i), &status, WNOHANG) == pids_.at(i)) {
         pids_.at(i) = -1;
         why = "kvserver #" + std::to_string(i) + " exited early (wait status " +
-              std::to_string(status) +
-              "); it must accept --shard-id and --shard-count (shard step 2 not merged?)";
+              std::to_string(status) + "); it must accept --shard-id and --shard-count";
         return true;
       }
     }

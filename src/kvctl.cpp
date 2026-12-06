@@ -207,16 +207,23 @@ int main(int argc, char** argv) {
     }
     int failures = 0;
     int total = 0;
+    bool dead_shard = false;
     auto all = client.Status();
     for (std::size_t shard = 0; shard < all.size(); ++shard) {
       std::cout << "shard " << shard << "\n";
       const auto& shard_endpoints = shard_map->Endpoints(static_cast<uint32_t>(shard));
+      int shard_failures = 0;
       for (std::size_t n = 0; n < all[shard].size(); ++n) {
-        failures += PrintStatus(shard_endpoints[n], all[shard][n]);
+        shard_failures += PrintStatus(shard_endpoints[n], all[shard][n]);
         ++total;
       }
+      failures += shard_failures;
+      if (shard_failures == static_cast<int>(all[shard].size())) {
+        dead_shard = true;
+      }
     }
-    if (failures == total) {
+    // A shard with no reachable node must not look healthy.
+    if (failures == total || dead_shard) {
       return NoEndpointReachable();
     }
     return 0;
