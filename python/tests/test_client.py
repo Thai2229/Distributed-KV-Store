@@ -19,6 +19,7 @@ class Fake(kv_pb2_grpc.KvServiceServicer):  # type: ignore[misc]
         self.calls = 0
         self.data: dict[bytes, bytes] = {}
         self.handler: Handler | None = None
+        self.shard = (0, 0)  # (shard_id, shard_count) reported by Status; 0 = old server
 
     def _scripted(self, request: Any) -> Any:
         self.calls += 1
@@ -48,7 +49,8 @@ class Fake(kv_pb2_grpc.KvServiceServicer):  # type: ignore[misc]
         return kv_pb2.DeleteResponse(code=kv_pb2.OK, existed=existed)
 
     def Status(self, request: Any, context: Any) -> Any:
-        return kv_pb2.StatusResponse(code=kv_pb2.OK, node_id=7, role="leader", term=3, leader_id=7)
+        return kv_pb2.StatusResponse(code=kv_pb2.OK, node_id=7, role="leader", term=3, leader_id=7,
+                                   shard_id=self.shard[0], shard_count=self.shard[1])
 
 
 @pytest.fixture

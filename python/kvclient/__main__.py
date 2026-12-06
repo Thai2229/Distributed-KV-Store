@@ -1,11 +1,12 @@
-"""CLI: python -m kvclient --endpoints a,b,c put|get|delete|status. Exit codes match kvctl."""
+"""CLI: python -m kvclient (--endpoints a,b,c | --shards "0=a,b;1=c,d") put|get|delete|status. Exit codes match kvctl."""
 import argparse
 import os
 import sys
 from collections.abc import Sequence
 from typing import Any
 
-from .client import KvClient, KvError
+from .client import KvError, StatusInfo
+from .sharded import ShardedClient, parse_shards
 
 
 class Once(argparse.Action):
@@ -25,7 +26,8 @@ class Parser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = Parser(prog="kvclient", allow_abbrev=False)
-    parser.add_argument("--endpoints", action=Once, required=True, help="host:port,host:port,...")
+    parser.add_argument("--endpoints", action=Once, help="host:port,host:port,...")
+    parser.add_argument("--shards", action=Once, help='"0=host:port,host:port;1=host:port,..."')
     parser.add_argument("--timeout-ms", action=Once, type=int, default=1000)
     sub = parser.add_subparsers(dest="command", required=True)
     put = sub.add_parser("put")
@@ -37,26 +39,53 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def print_status(endpoint: str, s: StatusInfo) -> int:
+    """Print one node line (errors to stderr); returns 1 if the node failed."""
+    if not s.ok:
+        print(f"{endpoint} error: {s.error}", file=sys.stderr)
+        return 1
+    print(f"{endpoint} node={s.node_id} role={s.role} term={s.term} leader={s.leader_id} "
+          f"commit={s.commit_index} last_log={s.last_log_index} shard={s.shard_id}/{s.shard_count}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    endpoints = args.endpoints.split(",")
-    if "" in endpoints or not 1 <= args.timeout_ms <= 600000:
-        parser.error("invalid --endpoints or --timeout-ms")
+    if args.endpoints is not None and args.shards is not None:
+        parser.error("--endpoints and --shards cannot be used both at once")
+    if args.endpoints is None and args.shards is None:
+        parser.error("--endpoints (or --shards) is required")
+    if not 1 <= args.timeout_ms <= 600000:
+        parser.error("invalid --timeout-ms")
     timeout = args.timeout_ms / 1000
-    client = KvClient(endpoints, timeout, timeout * 5)
+    if args.shards is not None:
+        try:
+            shards = parse_shards(args.shards)
+        except ValueError:
+            parser.error('invalid --shards: expected "0=host:port,...;1=host:port,..." with '
+                         "consecutive shard ids, 1 to 64 shards and no duplicate endpoints")
+    else:
+        endpoints = args.endpoints.split(",")
+        if "" in endpoints:
+            parser.error("invalid --endpoints")
+        shards = [endpoints]  # one shard routes every key to it
+    client = ShardedClient(shards, timeout, timeout * 5)
     if args.command == "status":
+        dead_shard = False
         failures = 0
-        for endpoint in endpoints:
-            try:
-                s = client.status(endpoint)
-            except KvError as e:
-                print(f"{endpoint} error: {e}", file=sys.stderr)
-                failures += 1
-                continue
-            print(f"{endpoint} node={s.node_id} role={s.role} term={s.term} leader={s.leader_id} "
-                  f"commit={s.commit_index} last_log={s.last_log_index}")
-        if failures == len(endpoints):
+        total = 0
+        for shard, nodes in enumerate(client.status()):
+            if args.shards is not None:
+                print(f"shard {shard}")
+            shard_failures = 0
+            for endpoint, node in zip(shards[shard], nodes, strict=True):
+                shard_failures += print_status(endpoint, node)
+            failures += shard_failures
+            total += len(nodes)
+            dead_shard = dead_shard or shard_failures == len(nodes)
+        # A shard with no reachable node must not look healthy.
+        if failures == total or dead_shard:
             print("kvclient: no endpoint reachable", file=sys.stderr)
             return 1
         return 0
