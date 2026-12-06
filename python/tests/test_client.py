@@ -139,6 +139,14 @@ def test_invalid_argument_is_not_retried(start: Any) -> None:
     assert fake.calls == 1
 
 
+def test_wrong_shard_is_not_retried(start: Any) -> None:
+    fake, addr = start()
+    fake.handler = lambda r: kv_pb2.PutResponse(code=kv_pb2.WRONG_SHARD)
+    with pytest.raises(KvError, match="wrong shard.*shard map"):
+        KvClient([addr]).put("k", "v")
+    assert fake.calls == 1
+
+
 def test_unreachable_endpoint_is_skipped(start: Any) -> None:
     fake, addr = start()
     KvClient([closed_port(), addr], retry_deadline=5).put("k", "v")

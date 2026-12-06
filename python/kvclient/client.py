@@ -68,7 +68,7 @@ class KvClient:
 
     UNAVAILABLE, TIMEOUT and transport errors move to the next endpoint with a 50ms..500ms doubling
     backoff until retry_deadline seconds have passed or max_attempts RPCs were made. INVALID_ARGUMENT
-    raises KvError at once.
+    and WRONG_SHARD raise KvError at once.
 
     A put that raised KvError, or returned Result.retried, is indeterminate: after TIMEOUT or a
     deadline the write may still commit later. Delete retries are not exactly-once, so a retried
@@ -180,6 +180,11 @@ class KvClient:
                     )
                 if resp.code == kv_pb2.INVALID_ARGUMENT:
                     raise KvError(f"{endpoint}: invalid argument")
+                if resp.code == kv_pb2.WRONG_SHARD:
+                    raise KvError(
+                        f"{endpoint}: wrong shard: this node does not own the key; "
+                        "check that the client's shard map matches the cluster"
+                    )
                 if resp.code == kv_pb2.NOT_LEADER:
                     last_error = f"{endpoint[:64]}: not leader"
                     hint = resp.leader_address

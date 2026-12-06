@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -10,9 +11,10 @@
 namespace kvstore {
 
 // Routes each key to the KvClient of the shard that owns it (map.ShardOf(key)). Thread-safe like
-// KvClient. A server answering WRONG_SHARD is never retried or redirected: the call fails at once
-// with an error mentioning "wrong shard" and "shard map". A shard that is down fails only its keys.
-// STUB: not implemented yet, every operation fails.
+// KvClient (the map and client list never change; each KvClient synchronizes itself).
+// Throws std::invalid_argument if the map has no endpoints. A server answering WRONG_SHARD is never
+// retried or redirected: the call fails at once with an error mentioning "wrong shard" and "shard
+// map". A shard that is down fails only its keys.
 class ShardedClient {
  public:
   explicit ShardedClient(
@@ -29,6 +31,7 @@ class ShardedClient {
 
  private:
   ShardMap map_;
+  std::vector<std::unique_ptr<KvClient>> clients_;  // one per shard, immutable after construction
 };
 
 }  // namespace kvstore
