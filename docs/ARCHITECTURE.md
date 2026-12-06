@@ -38,6 +38,7 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 - The node mutex is never held across a transport call or the apply callback.
 - `KvStore` uses a `std::shared_mutex`: many readers, one writer.
 - Client Put, Get and Delete share a cap of 32 in-flight calls. Excess calls get UNAVAILABLE immediately, and Raft and Status traffic stays served.
+- Metrics are relaxed atomic counters in `KvServer` (client outcomes and latency histograms) and `RaftNode` (elections, snapshots, applied entries), so counting takes no lock. Status adds the gauges from the existing accessors.
 - Every peer RPC has a deadline, 300 ms by default, so a hung peer cannot stall heartbeats.
 
 ## Server write path
@@ -50,7 +51,20 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 
 The keyspace is split over N independent Raft clusters. `SlotOf` (FNV-1a modulo 256) gives a key's slot, and shard i of N owns slots [i*256/N, (i+1)*256/N). `ShardMap` holds the endpoints of each shard. `ShardedClient` keeps one `KvClient` per shard and routes each call by `ShardOf(key)`, so leader following and retries stay inside a shard.
 
-A `kvserver` started with `--shard-id` and `--shard-count` checks the key of every Put, Get and Delete after admission and answers WRONG_SHARD for a key it does not own. Clients never retry or redirect on WRONG_SHARD, because it means the client's map and the cluster disagree. Status reports the node's shard id and count. Shards share nothing: there is no cross-shard transaction, no resharding, and the shard flags are not persisted.
+A `kvserver` started with `--shard-id` and `--shard-count` checks the key of every Put, Get and Delete after admission and answers WRONG_SHARD for a key it does not own. Clients never retry or redirect on WRONG_SHARD, because it means the client's map and the cluster disagree. Status reports the node's shard id and count. Shards share nothing: there is no cross-shard transaction. The shard flags are not persisted, but each shard's slot ownership is, in the replicated slot table below.
+
+## Replicated slot table
+
+Each shard keeps a `SlotTable` (owner, state and version per slot) inside its Raft state machine, next to the `KvStore`. Only log entries change it. `SlotCommand` entries start with the byte `S`, so they cannot be mistaken for a Put or Delete, and they apply in log order on every replica.
+
+- **Initial table.** The first time a leader sees an uninitialized table it proposes SLOT_INIT, seeded from `--shard-id`, `--shard-count` and `--initial-slots`. `even` (the default) gives slot s to shard `ShardOfSlot(s, count)`, the same as the static `ShardMap`, so existing clients and compose files keep working. `none` makes this shard own nothing, for a new empty shard that slots are moved to, and needs `--shard-count > 1`. Apply ignores SLOT_INIT once the table exists. Until it applies (a pre-table log, or a legacy snapshot), the seed assignment at version 1 decides ownership.
+- **Apply-time ownership.** A Put or Delete entry applies only if its slot is owned for writing at its own log position. Otherwise every replica skips it, and the waiting client gets WRONG_SHARD (with `owner_shard` and `owner_ver`) or MIGRATING, never OK. A write that was proposed before a HANDOFF applies. One committed after it does not. A Get checks the table after ReadIndex: owned and exporting slots are served, handed-off and not-owned slots answer WRONG_SHARD, importing slots answer MIGRATING. The leader also checks its local table before touching Raft, as a fast path. A follower that knows the leader answers NOT_LEADER instead, because its table may be stale; with no known leader it answers from its local table.
+- **MIGRATING** (code 6) means the slot is being moved and the request was not applied. Retry the same shard after a short backoff. It is counted in `client_migrating`.
+- **GetSlotMap** returns one replica's table (state, owner, peer, version per slot). It is a local read without ReadIndex, so a follower may lag.
+- **Snapshots.** The payload is `"KVSS"`, a u32 version, the u32 table length, the serialized table, then the old `KvStore` payload. A payload without the magic is a legacy one: it restores into an uninitialized table, which the leader then seeds. A malformed table section fails the restore and leaves the state untouched. A snapshot written by another `--shard-id` is refused.
+- **Apply path cost.** Apply holds the server mutex across the store operation, so reads of the same server wait for it. A write-only 3-node localhost bench (8 threads, 128-byte values) showed no measurable change against the code before the table (about 2.3k ops/s before and 2.4k after, within noise). The stall is longest for a PURGE (it deletes one slot, about 1/256 of the keys) and for an InstallSnapshot restore (the whole store is replaced under the mutex). Gets and Puts on that node wait for it.
+- **Deferred.** IMPORT_DATA and the dropping of imported keys on IMPORT_ABORT are not applied yet (R3b/R4). Only PURGE deletes keys today.
+- **Cross-shard ordering caveat.** One shard's table cannot see another's. The importing shard would accept IMPORT_COMMIT without the source's HANDOFF. Whoever drives a move must send IMPORT_COMMIT only after the source's HANDOFF succeeded. Nothing on the server enforces that yet, and there is no admin RPC: tests drive the table through a test-only seam.
 
 ## Testing
 
@@ -58,4 +72,4 @@ Snapshot tests cover each crash window of a compaction and install, and `scripts
 
 ## Not done
 
-Membership changes, TLS and authentication, a persisted commit index, group commit in the WAL, and metrics.
+Membership changes, TLS and authentication, a persisted commit index, and group commit in the WAL.

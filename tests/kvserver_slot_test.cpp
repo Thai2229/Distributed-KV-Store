@@ -246,7 +246,8 @@ TEST_F(KvServerSlotTest, InitialSlotsNoneOwnsNothingAndAnswersWrongShardWithAHin
   cluster.shard_count = 3;
   cluster.initial_slots = kvstore::InitialSlots::kNone;
   cluster.StartAll();
-  ASSERT_GE(cluster.WaitLeader(), 0);
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
   for (int i = 0; i < 3; ++i) {
     ASSERT_TRUE(WaitFor([&] { return Initialized(cluster.Address(i)); })) << "replica " << i;
     auto map = SlotMap(cluster.Address(i));
@@ -259,12 +260,12 @@ TEST_F(KvServerSlotTest, InitialSlotsNoneOwnsNothingAndAnswersWrongShardWithAHin
   }
   for (uint32_t shard : {0U, 1U, 2U}) {
     std::string key = KeyFor(shard, 3);
-    Reply put = Put(cluster.Address(0), key, "v");
+    Reply put = Put(cluster.Address(leader), key, "v");
     EXPECT_EQ(put.code, v1::WRONG_SHARD) << key;
     EXPECT_NE(put.owner_shard, 2U);
     EXPECT_EQ(put.owner_ver, 1U);
-    EXPECT_EQ(Get(cluster.Address(1), key).code, v1::WRONG_SHARD) << key;
-    EXPECT_EQ(Delete(cluster.Address(2), key).code, v1::WRONG_SHARD) << key;
+    EXPECT_EQ(Get(cluster.Address(leader), key).code, v1::WRONG_SHARD) << key;
+    EXPECT_EQ(Delete(cluster.Address(leader), key).code, v1::WRONG_SHARD) << key;
   }
 }
 
@@ -348,6 +349,52 @@ TEST_F(KvServerSlotTest, AnImportingSlotAnswersMigratingToReadsAndWrites) {
   Reply got = Get(addr, key);
   EXPECT_EQ(got.code, v1::OK);
   EXPECT_EQ(got.value, "v");
+}
+
+TEST_F(KvServerSlotTest, MigratingAndWrongShardRepliesAreCountedInTheOutcomeMetrics) {
+  auto server = StartSingle(kShard0, 2, "metrics");
+  std::string addr = AddrOf(*server);
+  std::string theirs = KeyFor(kShard1, 2);
+  uint32_t slot = kvstore::SlotOf(theirs);
+  EXPECT_EQ(Get(addr, theirs).code, v1::WRONG_SHARD);
+  ASSERT_TRUE(server->ProposeSlotCommandForTest(Cmd(SlotCommand::kImportBegin, slot, 1, 2)));
+  EXPECT_EQ(Get(addr, theirs).code, v1::MIGRATING);
+  EXPECT_EQ(Put(addr, theirs, "v").code, v1::MIGRATING);
+  EXPECT_EQ(Delete(addr, theirs).code, v1::MIGRATING);
+  grpc::ClientContext ctx;
+  v1::StatusResponse status;
+  ASSERT_TRUE(StubFor(addr)->Status(&Deadline(ctx), v1::StatusRequest(), &status).ok());
+  EXPECT_EQ(status.metrics().client_migrating(), 3U);
+  EXPECT_EQ(status.metrics().client_wrong_shard(), 1U);
+  EXPECT_EQ(status.metrics().puts_ok(), 0U);
+}
+
+// A follower's table may be stale, so while a leader is known the follower redirects instead of
+// answering WRONG_SHARD or MIGRATING from it.
+TEST_F(KvServerSlotTest, FollowersRedirectToTheLeaderInsteadOfAnsweringFromTheirOwnTable) {
+  Cluster cluster(3, dir_);
+  cluster.shard_count = 2;
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  ASSERT_TRUE(WaitFor([&] { return Initialized(cluster.Address(leader)); }));
+  std::string foreign = KeyFor(kShard1, 2);
+  std::string own = KeyFor(kShard0, 2);
+  ASSERT_TRUE(cluster.Server(leader).ProposeSlotCommandForTest(
+      Cmd(SlotCommand::kExportBegin, kvstore::SlotOf(own), 1, 2)));
+  for (int i = 0; i < 3; ++i) {
+    if (i == leader) {
+      EXPECT_EQ(Put(cluster.Address(i), foreign, "v").code, v1::WRONG_SHARD);
+      EXPECT_EQ(Put(cluster.Address(i), own, "v").code, v1::MIGRATING);
+      continue;
+    }
+    ASSERT_TRUE(WaitFor([&] { return cluster.Raft(i).LeaderId().has_value(); }));
+    for (const std::string& key : {foreign, own}) {
+      EXPECT_EQ(Put(cluster.Address(i), key, "v").code, v1::NOT_LEADER) << "node " << i;
+      EXPECT_EQ(Get(cluster.Address(i), key).code, v1::NOT_LEADER) << "node " << i;
+      EXPECT_EQ(Delete(cluster.Address(i), key).code, v1::NOT_LEADER) << "node " << i;
+    }
+  }
 }
 
 TEST_F(KvServerSlotTest, PurgeDeletesTheSlotsKeysFromTheStore) {
@@ -661,7 +708,12 @@ TEST_F(KvServerSlotTest, ALegacySnapshotPayloadRestoresIntoAnUninitializedTableT
   auto map = SlotMap(cluster.Address(leader));
   ASSERT_EQ(map.code(), v1::OK);
   EXPECT_FALSE(map.initialized()) << "legacy payload carries no table";
-  EXPECT_EQ(map.slots_size(), 0);
+  // Uninitialized: the seed table (ver 1) the node is serving under, flagged initialized=false.
+  ASSERT_EQ(map.slots_size(), 256);
+  for (uint32_t slot = 0; slot < 256; ++slot) {
+    EXPECT_EQ(map.slots(static_cast<int>(slot)).state(), v1::SLOT_OWNED);
+    EXPECT_EQ(map.slots(static_cast<int>(slot)).ver(), 1U);
+  }
 
   cluster.Start(first);
   ASSERT_TRUE(WaitFor([&] { return cluster.Leader() >= 0; }, 30s));

@@ -119,6 +119,42 @@ message DeleteResponse {
 
 message StatusRequest {}
 
+// Counters start at zero when the process starts. Gauges are read when Status is served.
+// <op>_latency_buckets has 6 non-cumulative counts, upper bounds in microseconds:
+// 1000, 5000, 20000, 100000, 500000, +inf.
+message Metrics {
+  uint64 puts_ok = 1;
+  uint64 gets_ok = 2;
+  uint64 deletes_ok = 3;
+  uint64 client_unavailable = 4;
+  uint64 client_timeouts = 5;
+  uint64 client_not_leader = 6;
+  uint64 client_invalid = 7;
+  uint64 client_wrong_shard = 8;
+  uint64 elections_started = 9;
+  uint64 elections_won = 10;
+  uint64 pre_votes_started = 11;
+  uint64 snapshots_taken = 12;
+  uint64 snapshots_failed = 13;
+  uint64 snapshots_installed = 14;
+  uint64 entries_applied = 15;
+  uint64 snapshot_index = 16;  // gauge
+  uint64 last_applied = 17;    // gauge
+  uint64 log_entries = 18;     // gauge
+  uint64 store_keys = 19;      // gauge
+  uint64 store_bytes = 20;     // gauge
+  repeated uint64 put_latency_buckets = 21;
+  uint64 put_latency_sum_us = 22;
+  uint64 put_latency_count = 23;
+  repeated uint64 get_latency_buckets = 24;
+  uint64 get_latency_sum_us = 25;
+  uint64 get_latency_count = 26;
+  repeated uint64 delete_latency_buckets = 27;
+  uint64 delete_latency_sum_us = 28;
+  uint64 delete_latency_count = 29;
+  uint64 client_migrating = 30;  // MIGRATING replies (slot being moved)
+}
+
 message StatusResponse {
   Code code = 1;
   string leader_address = 2;
@@ -130,6 +166,7 @@ message StatusResponse {
   uint64 last_log_index = 8;
   uint32 shard_id = 9;
   uint32 shard_count = 10;
+  Metrics metrics = 11;
 }
 
 // Numbering matches kvstore::SlotState.
@@ -152,7 +189,8 @@ message SlotEntry {
 message GetSlotMapRequest {}
 
 // The slot table of the answering replica, read locally without ReadIndex: a follower may lag.
-// initialized is false (and slots empty) until the shard's SLOT_INIT entry is applied there.
+// initialized is false until the shard's SLOT_INIT entry is applied there; slots then holds the
+// seed table (ver 1) the node serves under meanwhile.
 message GetSlotMapResponse {
   Code code = 1;
   bool initialized = 2;

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,7 @@ namespace {
 // Command: [op][u64 node id][u64 request seq][u64 key length][key][value]; empty = no-op.
 constexpr char kOpPut = 'P';
 constexpr char kOpDelete = 'D';
+constexpr uint64_t kMaxPreInitSkipLogs = 10;
 constexpr char kSlotTag = 'S';  // SlotCommand entries, see slot_table.h
 constexpr std::size_t kHeaderBytes = 1 + 8 + 8 + 8;
 
@@ -113,6 +115,48 @@ bool Reject(const SlotCheck& check, Response* response) {
   return false;
 }
 
+// Latency of one operation: bucket upper bounds in microseconds, the last bucket is +inf.
+constexpr std::array<uint64_t, 5> kLatencyBoundsUs = {1000, 5000, 20000, 100000, 500000};
+
+struct OpStats {
+  std::array<std::atomic<uint64_t>, kLatencyBoundsUs.size() + 1> buckets{};
+  std::atomic<uint64_t> sum_us{0};
+  std::atomic<uint64_t> count{0};
+
+  void Observe(uint64_t us) {
+    std::size_t bucket = 0;
+    while (bucket < kLatencyBoundsUs.size() && us > kLatencyBoundsUs[bucket]) {
+      ++bucket;
+    }
+    buckets[bucket].fetch_add(1, std::memory_order_relaxed);
+    sum_us.fetch_add(us, std::memory_order_relaxed);
+    count.fetch_add(1, std::memory_order_relaxed);
+  }
+  // Adds the bucket counts to `out`; returns (sum_us, count).
+  std::pair<uint64_t, uint64_t> Fill(google::protobuf::RepeatedField<uint64_t>* out) const {
+    for (const auto& bucket : buckets) {
+      out->Add(bucket.load(std::memory_order_relaxed));
+    }
+    return {sum_us.load(std::memory_order_relaxed), count.load(std::memory_order_relaxed)};
+  }
+};
+
+// Relaxed counters: nothing orders them against other state.
+struct ClientCounters {
+  std::atomic<uint64_t> puts_ok{0};
+  std::atomic<uint64_t> gets_ok{0};
+  std::atomic<uint64_t> deletes_ok{0};
+  std::atomic<uint64_t> unavailable{0};
+  std::atomic<uint64_t> timeouts{0};
+  std::atomic<uint64_t> not_leader{0};
+  std::atomic<uint64_t> invalid{0};
+  std::atomic<uint64_t> wrong_shard{0};
+  std::atomic<uint64_t> migrating{0};
+  OpStats put;
+  OpStats get;
+  OpStats del;
+};
+
 }  // namespace
 
 struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
@@ -150,9 +194,26 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return {table.Serves(slot, write), table.Info(slot).owner, table.Info(slot).ver};
   }
 
-  SlotCheck CheckKey(const std::string& key, bool write) {
-    std::lock_guard lock(mutex);
-    return CheckSlot(SlotOf(key), write);
+  // Fast path before Raft. A follower's table may be stale, so while a leader is known it only
+  // redirects (NOT_LEADER); WRONG_SHARD/MIGRATING come from the leader's table here, and from the
+  // apply-time / after-ReadIndex checks authoritatively. With no known leader the local table
+  // answers. Returns true if `response` is complete.
+  template <class Response>
+  bool RejectEarly(const std::string& key, bool write, Response* response) {
+    if (node->GetRole() != Role::kLeader) {
+      std::string leader = LeaderAddress();
+      if (!leader.empty()) {
+        response->set_code(v1::NOT_LEADER);
+        response->set_leader_address(leader);
+        return true;
+      }
+    }
+    SlotCheck check{ServeResult::kServe, 0, 0};
+    {
+      std::lock_guard lock(mutex);
+      check = CheckSlot(SlotOf(key), write);
+    }
+    return Reject(check, response);
   }
 
   // Leader only, once per term and only while the applied table is uninitialized: proposes
@@ -183,7 +244,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   KvStore store;
   SlotTable table{config.shard_id};  // guarded by mutex; changed only by Apply and Restore
   std::array<uint32_t, kSlots> seed_owner{};
-  std::atomic<uint64_t> init_term{0};  // last term this node proposed SLOT_INIT in
+  std::atomic<uint64_t> pre_init_skips{0};       // log lines are capped
+  bool track_slot_entries = false;               // test seam, guarded by mutex
+  std::map<uint64_t, std::string> slot_entries;  // index -> command, only while tracking
+  std::atomic<uint64_t> init_term{0};            // last term this node proposed SLOT_INIT in
   std::thread init_thread;
   std::mutex mutex;  // guards waiters, last_applied, table; never held across Raft or gRPC calls
   std::condition_variable cv;
@@ -199,6 +263,44 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   std::unique_ptr<RaftNode> node;
   std::unique_ptr<grpc::Server> server;
   std::atomic<std::size_t> in_flight{0};  // Put/Get/Delete calls being served
+  ClientCounters counters;
+
+  // Runs a client handler body, then counts its outcome once and its latency. A gRPC error status
+  // is an admission rejection. Status calls are not measured.
+  template <class Resp, class Body>
+  grpc::Status Measured(OpStats& op, std::atomic<uint64_t>& ok, Resp* response, Body body) {
+    auto start = Clock::now();
+    grpc::Status status = body();
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+    op.Observe(static_cast<uint64_t>(us));
+    std::atomic<uint64_t>* outcome = &counters.unavailable;
+    if (status.ok()) {
+      switch (response->code()) {
+        case v1::OK:
+          outcome = &ok;
+          break;
+        case v1::INVALID_ARGUMENT:
+          outcome = &counters.invalid;
+          break;
+        case v1::WRONG_SHARD:
+          outcome = &counters.wrong_shard;
+          break;
+        case v1::MIGRATING:
+          outcome = &counters.migrating;
+          break;
+        case v1::NOT_LEADER:
+          outcome = &counters.not_leader;
+          break;
+        case v1::TIMEOUT:
+          outcome = &counters.timeouts;
+          break;
+        default:
+          break;
+      }
+    }
+    outcome->fetch_add(1, std::memory_order_relaxed);
+    return status;
+  }
 
   // Admission control: counts a client call, or reports that the cap is reached.
   struct Admission {
@@ -214,6 +316,9 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   void Apply(uint64_t index, const std::string& command) {
     std::lock_guard lock(mutex);
     if (!command.empty() && command[0] == kSlotTag) {
+      if (track_slot_entries) {
+        slot_entries[index] = command;
+      }
       std::optional<SlotCommand> cmd = DecodeSlotCommand(command);
       if (cmd.has_value() && table.Apply(*cmd) == ApplyResult::kApplied &&
           cmd->kind == SlotCommand::kPurge) {
@@ -240,6 +345,11 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
         result.code = v1::WRONG_SHARD;
         result.owner = check.owner;
         result.ver = check.ver;
+      }
+      if (!table.Initialized() && check.result != ServeResult::kServe &&
+          pre_init_skips.fetch_add(1) < kMaxPreInitSkipLogs) {
+        std::cerr << "kvserver: skipped log entry " << index
+                  << " (slot not owned under the seed table before SLOT_INIT applied)\n";
       }
       auto waiter = waiters.find(id);
       if (waiter != waiters.end()) {
@@ -274,13 +384,21 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return out + table_bytes;
   }
 
+  // KvStore enforces kMaxSnapshotBytes on its own part; the header must fit in the same limit.
+  static std::string WithHeader(const std::string& header, const std::string& payload) {
+    if (header.size() + payload.size() > kMaxSnapshotBytes) {
+      throw std::runtime_error("snapshot with slot table exceeds kMaxSnapshotBytes");
+    }
+    return header + payload;
+  }
+
   std::string TakeSnapshot() {
     std::string header;
     {
       std::lock_guard lock(mutex);
       header = SnapshotHeader(table.Serialize());
     }
-    return header + store.Serialize();
+    return WithHeader(header, store.Serialize());
   }
 
   std::function<std::string()> CaptureSnapshot() {
@@ -288,7 +406,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     std::string header = SnapshotHeader(table.Serialize());
     std::function<std::string()> serialize = store.Capture();
     return [header = std::move(header), serialize = std::move(serialize)] {
-      return header + serialize();
+      return WithHeader(header, serialize());
     };
   }
 
@@ -322,7 +440,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return config.peers.at(*leader);
   }
 
-  // Proposes a Put (value set) or Delete and waits until it is applied here.
   // The outcome of a Put/Delete that was applied: the slot owner hint for WRONG_SHARD.
   struct Hint {
     uint32_t owner = 0;
@@ -337,6 +454,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     }
   }
 
+  // Proposes a Put (value set) or Delete and waits until it is applied here.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (key, value)
   v1::Code Submit(char op, const std::string& key, const std::string& value, std::string& leader,
                   bool& existed, Hint& hint) {
@@ -424,6 +542,23 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Put(grpc::ServerContext*, const v1::PutRequest* request,
                    v1::PutResponse* response) override {
+    return Measured(counters.put, counters.puts_ok, response,
+                    [&] { return PutBody(request, response); });
+  }
+
+  grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
+                      v1::DeleteResponse* response) override {
+    return Measured(counters.del, counters.deletes_ok, response,
+                    [&] { return DeleteBody(request, response); });
+  }
+
+  grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
+                   v1::GetResponse* response) override {
+    return Measured(counters.get, counters.gets_ok, response,
+                    [&] { return GetBody(request, response); });
+  }
+
+  grpc::Status PutBody(const v1::PutRequest* request, v1::PutResponse* response) {
     Admission admission(in_flight);
     if (!admission.admitted) {
       return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
@@ -434,7 +569,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       return grpc::Status::OK;
     }
     ProposeInitIfNeeded();
-    if (Reject(CheckKey(request->key(), true), response)) {
+    if (RejectEarly(request->key(), true, response)) {
       return grpc::Status::OK;
     }
     std::string leader;
@@ -446,8 +581,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
-                      v1::DeleteResponse* response) override {
+  grpc::Status DeleteBody(const v1::DeleteRequest* request, v1::DeleteResponse* response) {
     Admission admission(in_flight);
     if (!admission.admitted) {
       return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
@@ -457,7 +591,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       return grpc::Status::OK;
     }
     ProposeInitIfNeeded();
-    if (Reject(CheckKey(request->key(), true), response)) {
+    if (RejectEarly(request->key(), true, response)) {
       return grpc::Status::OK;
     }
     std::string leader;
@@ -470,8 +604,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return grpc::Status::OK;
   }
 
-  grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
-                   v1::GetResponse* response) override {
+  grpc::Status GetBody(const v1::GetRequest* request, v1::GetResponse* response) {
     Admission admission(in_flight);
     if (!admission.admitted) {
       return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
@@ -481,7 +614,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       return grpc::Status::OK;
     }
     ProposeInitIfNeeded();
-    if (Reject(CheckKey(request->key(), false), response)) {
+    if (RejectEarly(request->key(), false, response)) {
       return grpc::Status::OK;
     }
     auto deadline = Clock::now() + config.request_timeout;
@@ -514,7 +647,8 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
       auto committed = node->EntryAt(node->CommitIndex());
       if (!committed.has_value() || committed->term != node->Term()) {
         uint64_t term = node->Term();
-        if (noop_term.exchange(term) != term) {
+        // A SLOT_INIT proposed in this term is the current-term entry the read waits for.
+        if (init_term.load() != term && noop_term.exchange(term) != term) {
           node->Propose("");
         }
       }
@@ -522,6 +656,45 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     }
     response->set_code(v1::UNAVAILABLE);
     return grpc::Status::OK;
+  }
+
+  void FillMetrics(v1::Metrics* out) {
+    constexpr auto kRelaxed = std::memory_order_relaxed;
+    out->set_puts_ok(counters.puts_ok.load(kRelaxed));
+    out->set_gets_ok(counters.gets_ok.load(kRelaxed));
+    out->set_deletes_ok(counters.deletes_ok.load(kRelaxed));
+    out->set_client_unavailable(counters.unavailable.load(kRelaxed));
+    out->set_client_timeouts(counters.timeouts.load(kRelaxed));
+    out->set_client_not_leader(counters.not_leader.load(kRelaxed));
+    out->set_client_invalid(counters.invalid.load(kRelaxed));
+    out->set_client_wrong_shard(counters.wrong_shard.load(kRelaxed));
+    out->set_client_migrating(counters.migrating.load(kRelaxed));
+    RaftMetrics raft = node->Metrics();
+    out->set_elections_started(raft.elections_started);
+    out->set_elections_won(raft.elections_won);
+    out->set_pre_votes_started(raft.pre_votes_started);
+    out->set_snapshots_taken(raft.snapshots_taken);
+    out->set_snapshots_failed(raft.snapshots_failed);
+    out->set_snapshots_installed(raft.snapshots_installed);
+    out->set_entries_applied(raft.entries_applied);
+    uint64_t snapshot_index = node->SnapshotIndex();
+    out->set_snapshot_index(snapshot_index);
+    out->set_log_entries(node->LastLogIndex() - snapshot_index);
+    {
+      std::lock_guard lock(mutex);
+      out->set_last_applied(last_applied);
+    }
+    out->set_store_keys(store.Size());
+    out->set_store_bytes(store.ApproxBytes());
+    auto [put_sum, put_count] = counters.put.Fill(out->mutable_put_latency_buckets());
+    out->set_put_latency_sum_us(put_sum);
+    out->set_put_latency_count(put_count);
+    auto [get_sum, get_count] = counters.get.Fill(out->mutable_get_latency_buckets());
+    out->set_get_latency_sum_us(get_sum);
+    out->set_get_latency_count(get_count);
+    auto [del_sum, del_count] = counters.del.Fill(out->mutable_delete_latency_buckets());
+    out->set_delete_latency_sum_us(del_sum);
+    out->set_delete_latency_count(del_count);
   }
 
   grpc::Status Status(grpc::ServerContext*, const v1::StatusRequest*,
@@ -545,6 +718,7 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     response->set_last_log_index(node->LastLogIndex());
     response->set_shard_id(config.shard_id);
     response->set_shard_count(config.shard_count);
+    FillMetrics(response->mutable_metrics());
     return grpc::Status::OK;
   }
 
@@ -555,15 +729,18 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     response->set_code(v1::OK);
     response->set_shard_id(config.shard_id);
     response->set_initialized(table.Initialized());
-    if (table.Initialized()) {
-      for (uint32_t slot = 0; slot < kSlots; ++slot) {
-        SlotInfo info = table.Info(slot);
-        v1::SlotEntry* entry = response->add_slots();
-        entry->set_state(static_cast<v1::SlotStateCode>(info.state));
-        entry->set_owner(info.owner);
-        entry->set_peer(info.peer);
-        entry->set_ver(info.ver);
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      SlotInfo info{SlotState::kOwned, config.shard_id, config.shard_id, 1};
+      if (table.Initialized()) {
+        info = table.Info(slot);
+      } else if (seed_owner[slot] != config.shard_id) {
+        info = SlotInfo{SlotState::kNotOwned, seed_owner[slot], seed_owner[slot], 1};
       }
+      v1::SlotEntry* entry = response->add_slots();
+      entry->set_state(static_cast<v1::SlotStateCode>(info.state));
+      entry->set_owner(info.owner);
+      entry->set_peer(info.peer);
+      entry->set_ver(info.ver);
     }
     return grpc::Status::OK;
   }
@@ -656,16 +833,24 @@ RaftNode& KvServer::Raft() { return *impl_->node; }
 
 std::optional<uint64_t> KvServer::ProposeSlotCommandForTest(const SlotCommand& cmd) {
   auto& impl = *impl_;
-  auto index = impl.node->Propose(Encode(cmd));
+  std::string encoded = Encode(cmd);
+  {
+    std::lock_guard lock(impl.mutex);
+    impl.track_slot_entries = true;
+  }
+  auto index = impl.node->Propose(encoded);
   if (!index.has_value()) {
     return std::nullopt;
   }
   std::unique_lock lock(impl.mutex);
-  bool applied = impl.cv.wait_for(lock, impl.config.request_timeout,
-                                  [&] { return impl.stopped || impl.last_applied >= *index; });
-  if (!applied || impl.last_applied < *index) {
+  impl.cv.wait_for(lock, impl.config.request_timeout,
+                   [&] { return impl.stopped || impl.last_applied >= *index; });
+  // Success only if the entry applied at that index is our own, not another leader's.
+  auto applied = impl.slot_entries.find(*index);
+  if (applied == impl.slot_entries.end() || applied->second != encoded) {
     return std::nullopt;
   }
+  impl.slot_entries.erase(applied);
   return index;
 }
 

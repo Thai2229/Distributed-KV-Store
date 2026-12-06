@@ -1,4 +1,4 @@
-"""CLI: python -m kvclient (--endpoints a,b,c | --shards "0=a,b;1=c,d") put|get|delete|status. Exit codes match kvctl."""
+"""CLI: python -m kvclient (--endpoints a,b,c | --shards "0=a,b;1=c,d") put|get|delete|status|metrics. Exit codes match kvctl."""
 import argparse
 import os
 import sys
@@ -7,6 +7,8 @@ from typing import Any
 
 from .client import KvError, StatusInfo
 from .sharded import ShardedClient, parse_shards
+
+BOUNDS = ["1000", "5000", "20000", "100000", "500000", "inf"]
 
 
 class Once(argparse.Action):
@@ -36,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("get").add_argument("key")
     sub.add_parser("delete").add_argument("key")
     sub.add_parser("status")
+    sub.add_parser("metrics")
     return parser
 
 
@@ -47,6 +50,26 @@ def print_status(endpoint: str, s: StatusInfo) -> int:
     print(f"{endpoint} node={s.node_id} role={s.role} term={s.term} leader={s.leader_id} "
           f"commit={s.commit_index} last_log={s.last_log_index} shard={s.shard_id}/{s.shard_count}")
     return 0
+
+
+def print_metrics(endpoint: str, s: StatusInfo) -> int:
+    """Print one node's metrics, one name=value per line; returns 1 if the node failed."""
+    if not s.ok:
+        print(f"{endpoint} error: {s.error}", file=sys.stderr)
+        return 1
+    for name, value in s.metrics.items():
+        if isinstance(value, list):
+            for bound, count in zip(BOUNDS, value, strict=True):
+                print(f"{endpoint} {name.replace('_buckets', '_us_le_')}{bound}={count}")
+        else:
+            print(f"{endpoint} {name}={value}")
+    return 0
+
+
+def print_node(command: str, endpoint: str, s: StatusInfo) -> int:
+    if command == "metrics":
+        return print_metrics(endpoint, s)
+    return print_status(endpoint, s)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -71,7 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("invalid --endpoints")
         shards = [endpoints]  # one shard routes every key to it
     client = ShardedClient(shards, timeout, timeout * 5)
-    if args.command == "status":
+    if args.command in ("status", "metrics"):
         dead_shard = False
         failures = 0
         total = 0
@@ -80,7 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"shard {shard}")
             shard_failures = 0
             for endpoint, node in zip(shards[shard], nodes, strict=True):
-                shard_failures += print_status(endpoint, node)
+                shard_failures += print_node(args.command, endpoint, node)
             failures += shard_failures
             total += len(nodes)
             dead_shard = dead_shard or shard_failures == len(nodes)

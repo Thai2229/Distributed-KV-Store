@@ -401,6 +401,14 @@ uint64_t RaftNode::SnapshotIndex() const {
   return snapshot_index_;
 }
 
+RaftMetrics RaftNode::Metrics() const {
+  constexpr auto kRelaxed = std::memory_order_relaxed;
+  return {counters_.elections_started.load(kRelaxed), counters_.elections_won.load(kRelaxed),
+          counters_.pre_votes_started.load(kRelaxed), counters_.snapshots_taken.load(kRelaxed),
+          counters_.snapshots_failed.load(kRelaxed),  counters_.snapshots_installed.load(kRelaxed),
+          counters_.entries_applied.load(kRelaxed)};
+}
+
 uint64_t RaftNode::CommitIndex() const {
   std::lock_guard lock(mutex_);
   return commit_index_;
@@ -482,6 +490,7 @@ void RaftNode::ApplyLoop() {
       apply_(index, command);
     }
     lock.lock();
+    counters_.entries_applied.fetch_add(1, std::memory_order_relaxed);
     last_applied_ = index;  // after apply_, so ReadIndex sees the state machine caught up
     read_cv_.notify_all();
     if (SnapshotDue()) {
@@ -504,6 +513,7 @@ bool RaftNode::SnapshotDue() const {
 
 void RaftNode::NoteSnapshotFailure(uint64_t index, const std::exception& e) {
   snapshot_attempt_ = index;
+  counters_.snapshots_failed.fetch_add(1, std::memory_order_relaxed);
   auto now = std::chrono::steady_clock::now();
   if (!last_snapshot_warn_.has_value() || now - *last_snapshot_warn_ >= std::chrono::seconds(60)) {
     last_snapshot_warn_ = now;
@@ -518,6 +528,7 @@ void RaftNode::CompactLog(uint64_t index, uint64_t term) {
   log_.erase(log_.begin(), log_.begin() + static_cast<std::ptrdiff_t>(index - snapshot_index_));
   snapshot_index_ = index;
   snapshot_term_ = term;
+  counters_.snapshots_taken.fetch_add(1, std::memory_order_relaxed);
   log_wal_.Rewrite(LogRecords());
 }
 
@@ -676,6 +687,7 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
       snapshot_index_ = install.index;
       snapshot_term_ = install.term;
       ++install_generation_;
+      counters_.snapshots_installed.fetch_add(1, std::memory_order_relaxed);
       log_wal_.Rewrite(LogRecords());
       last_applied_ = install.index;
       read_cv_.notify_all();
@@ -768,6 +780,7 @@ void RaftNode::Run() {
 // Returns false (deadline reset) if not, or if state changed meanwhile. Caller holds mutex_.
 bool RaftNode::PreVote(std::unique_lock<std::mutex>& lock) {
   uint64_t term = current_term_ + 1;
+  counters_.pre_votes_started.fetch_add(1, std::memory_order_relaxed);
   auto contact = last_leader_contact_;
   RequestVoteArgs args{term, id_, LastIndex(), LastLogTerm(), true};
 
@@ -816,6 +829,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
     return;
   }
   uint64_t term = current_term_ + 1;
+  counters_.elections_started.fetch_add(1, std::memory_order_relaxed);
   SetTermAndVote(term, id_);
   role_ = Role::kCandidate;
   leader_id_ = -1;
@@ -853,6 +867,7 @@ void RaftNode::Elect(std::unique_lock<std::mutex>& lock) {
   }
   if (votes * 2 > peers_.size() + 1) {
     role_ = Role::kLeader;
+    counters_.elections_won.fetch_add(1, std::memory_order_relaxed);
     leader_id_ = id_;
     next_index_.assign(peers_.size(), LastIndex() + 1);
     match_index_.assign(peers_.size(), 0);

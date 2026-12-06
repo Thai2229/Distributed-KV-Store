@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char* kUsage =
     "usage: kvctl (--endpoints host:port,... | --shards \"0=h:p,h:p;1=h:p,h:p\") [--timeout-ms N] "
-    "put KEY VALUE | get KEY | delete KEY | status |\n"
+    "put KEY VALUE | get KEY | delete KEY | status | metrics |\n"
     "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n";
 
 int Usage(const std::string& message) {
@@ -137,6 +137,18 @@ int PrintStatus(const std::string& endpoint, const kvstore::KvClient::StatusInfo
   return 0;
 }
 
+// Prints "<endpoint> name=value" per metric (errors to stderr); returns how many nodes failed.
+int PrintMetrics(const std::string& endpoint, const kvstore::KvClient::StatusInfo& s) {
+  if (!s.ok) {
+    std::cerr << endpoint << " error: " << s.error << "\n";
+    return 1;
+  }
+  for (const auto& [name, value] : s.metrics) {
+    std::cout << endpoint << " " << name << "=" << value << "\n";
+  }
+  return 0;
+}
+
 int NoEndpointReachable() {
   std::cerr << "kvctl: no endpoint reachable\n";
   return 1;
@@ -192,7 +204,8 @@ int main(int argc, char** argv) {
   std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
   bool shape_ok = (command == "put" && rest.size() == 2) ||
                   ((command == "get" || command == "delete") && rest.size() == 1) ||
-                  (command == "status" && rest.empty()) || command == "bench";
+                  ((command == "status" || command == "metrics") && rest.empty()) ||
+                  command == "bench";
   if (!shape_ok) {
     return Usage("bad command or arguments: " + command);
   }
@@ -202,7 +215,7 @@ int main(int argc, char** argv) {
     if (command == "bench") {
       return RunBenchCommand(client, rest);
     }
-    if (command != "status") {
+    if (command != "status" && command != "metrics") {
       return RunKeyCommand(client, command, rest);
     }
     int failures = 0;
@@ -214,7 +227,11 @@ int main(int argc, char** argv) {
       const auto& shard_endpoints = shard_map->Endpoints(static_cast<uint32_t>(shard));
       int shard_failures = 0;
       for (std::size_t n = 0; n < all[shard].size(); ++n) {
-        shard_failures += PrintStatus(shard_endpoints[n], all[shard][n]);
+        if (command == "metrics") {
+          shard_failures += PrintMetrics(shard_endpoints[n], all[shard][n]);
+        } else {
+          shard_failures += PrintStatus(shard_endpoints[n], all[shard][n]);
+        }
         ++total;
       }
       failures += shard_failures;
@@ -232,12 +249,16 @@ int main(int argc, char** argv) {
   if (command == "bench") {
     return RunBenchCommand(client, rest);
   }
-  if (command != "status") {
+  if (command != "status" && command != "metrics") {
     return RunKeyCommand(client, command, rest);
   }
   int failures = 0;
   for (const auto& endpoint : endpoints) {
-    failures += PrintStatus(endpoint, client.Status(endpoint));
+    if (command == "metrics") {
+      failures += PrintMetrics(endpoint, client.Status(endpoint));
+    } else {
+      failures += PrintStatus(endpoint, client.Status(endpoint));
+    }
   }
   if (failures == static_cast<int>(endpoints.size())) {
     return NoEndpointReachable();

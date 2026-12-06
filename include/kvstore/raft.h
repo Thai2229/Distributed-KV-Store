@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -122,6 +123,17 @@ struct SnapshotHooks {
   std::function<std::function<std::string()>()> capture;
 };
 
+// Monotonic counters since the node was constructed.
+struct RaftMetrics {
+  uint64_t elections_started = 0;
+  uint64_t elections_won = 0;
+  uint64_t pre_votes_started = 0;
+  uint64_t snapshots_taken = 0;
+  uint64_t snapshots_failed = 0;
+  uint64_t snapshots_installed = 0;
+  uint64_t entries_applied = 0;
+};
+
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
 
 // Leader election and log replication. current_term and voted_for are persisted through Wal at
@@ -155,6 +167,7 @@ class RaftNode {
   uint64_t LastLogIndex() const;
   uint64_t CommitIndex() const;
   uint64_t SnapshotIndex() const;
+  RaftMetrics Metrics() const;  // lock-free
   std::optional<LogEntry> EntryAt(uint64_t index) const;
 
   // Linearizable read barrier (Raft ReadIndex). Only a leader returns a value. It
@@ -219,6 +232,16 @@ class RaftNode {
     std::string data;
   };
 
+  struct Counters {
+    std::atomic<uint64_t> elections_started{0};
+    std::atomic<uint64_t> elections_won{0};
+    std::atomic<uint64_t> pre_votes_started{0};
+    std::atomic<uint64_t> snapshots_taken{0};
+    std::atomic<uint64_t> snapshots_failed{0};
+    std::atomic<uint64_t> snapshots_installed{0};
+    std::atomic<uint64_t> entries_applied{0};
+  };
+
   int id_;
   std::vector<int> peers_;
   Transport& transport_;
@@ -244,6 +267,7 @@ class RaftNode {
   std::vector<bool> sending_;         // per peers_ position: a transfer is running
   std::vector<unsigned> snap_fails_;  // per peers_ position: consecutive failed transfers
   std::vector<std::chrono::steady_clock::time_point> snap_retry_;  // earliest next transfer
+  Counters counters_;                                              // relaxed increments
   std::mt19937 rng_;
   std::chrono::steady_clock::time_point deadline_;
   std::optional<std::chrono::steady_clock::time_point> last_leader_contact_;
