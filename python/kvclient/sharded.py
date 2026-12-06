@@ -27,7 +27,7 @@ def _valid_endpoint(endpoint: str) -> bool:
 def parse_shards(spec: str) -> list[list[str]]:
     """Parse "0=h:p,h:p;1=h:p" with the same strict rules as ShardMap::Parse. Raises ValueError."""
     segments = spec.split(";")
-    if not spec or len(spec.encode()) > MAX_SPEC_LENGTH or len(segments) > MAX_SHARDS:
+    if not spec or len(spec.encode("utf-8", "surrogateescape")) > MAX_SPEC_LENGTH or len(segments) > MAX_SHARDS:
         raise ValueError("invalid shard spec")
     seen: set[str] = set()
     shards: list[list[str]] = []

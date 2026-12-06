@@ -86,13 +86,18 @@ def test_sharded_routing_agrees_with_kvctl(tmp_path: Path) -> None:
                 client.put(f"key-{i}", f"value-{i}")
             for i in range(50):
                 assert client.get(f"key-{i}").value == f"value-{i}".encode()
+            client.put("caf\u00e9", "binary-ok")  # a key with bytes >= 0x80 routes the same in C++
             for shard in client.status():
                 assert all(node.ok and node.shard_count == 2 for node in shard)
-        for i in range(0, 50, 7):
+        for i in range(50):
             out = subprocess.run(
                 [str(Path(str(BUILD)) / "kvctl"), "--shards", spec, "get", f"key-{i}"],
                 capture_output=True, text=True, timeout=30, check=True)
             assert out.stdout == f"value-{i}\n"
+        out = subprocess.run(
+            [str(Path(str(BUILD)) / "kvctl"), "--shards", spec, "get", "caf\u00e9"],
+            capture_output=True, text=True, timeout=30, check=True)
+        assert out.stdout == "binary-ok\n"
     finally:
         for p in procs:
             p.kill()

@@ -41,6 +41,9 @@ def test_parse_accepts_and_bounds() -> None:
         with pytest.raises(ValueError):
             parse_shards(spec)
     assert len(parse_shards("0=" + ",".join(f"h{i}:1" for i in range(16)))[0]) == 16
+    # bytes >= 0x80 in a host are accepted, like the C++ parser (surrogate escapes are raw bytes)
+    assert parse_shards("0=\u00e9:1,\u00e9:2") == [["\u00e9:1", "\u00e9:2"]]
+    assert parse_shards("0=\udcffh:1") == [["\udcffh:1"]]
 
 
 def test_slot_vectors_match_cpp() -> None:
