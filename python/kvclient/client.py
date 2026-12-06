@@ -41,6 +41,10 @@ class StatusInfo:
     leader_id: int  # -1 if unknown
     commit_index: int
     last_log_index: int
+    shard_id: int = 0
+    shard_count: int = 1  # StatusResponse sends 0 from a server older than sharding: one shard
+    ok: bool = True
+    error: str = ""
 
 
 def _plausible(hint: str) -> bool:
@@ -126,7 +130,10 @@ class KvClient:
             raise KvError(f"{endpoint}: {e.details()}") from e
         if resp.code != kv_pb2.OK:
             raise KvError(f"{endpoint}: node returned an error code")
-        return StatusInfo(resp.node_id, resp.role, resp.term, resp.leader_id, resp.commit_index, resp.last_log_index)
+        return StatusInfo(
+            resp.node_id, resp.role, resp.term, resp.leader_id, resp.commit_index, resp.last_log_index,
+            resp.shard_id, max(resp.shard_count, 1),
+        )
 
     def _stub(self, endpoint: str) -> Any:
         with self._lock:
