@@ -669,17 +669,18 @@ Resharder::Result Resharder::Run(Mode mode, const std::vector<uint32_t>& slots, 
       from == to || from >= map_.ShardCount() || to >= map_.ShardCount()) {
     return Result{false,
                   "invalid request: need at least one distinct slot below 256 and two different "
-                  "shards of the --shards spec"};
+                  "shards of the --shards spec",
+                  ""};
   }
   Mover mover(map_, client_, config_, leader_);
   for (uint32_t slot : slots) {
     try {
       mover.MoveSlot(mode, slot, from, to);
     } catch (const MoveError& error) {
-      return Result{false, "slot " + std::to_string(slot) + ": " + error.what()};
+      return Result{false, "slot " + std::to_string(slot) + ": " + error.what(), ""};
     }
   }
-  return Result{true, ""};
+  return Result{true, "", ""};
 }
 
 }  // namespace kvstore

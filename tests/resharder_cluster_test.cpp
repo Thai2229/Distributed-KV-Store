@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -292,6 +293,18 @@ TEST_F(ReshardClusterTest, ACrashedCoordinatorIsResumedAfterEveryStep) {
     ExpectOwner(slot, 1, 0);
     ++slot;
   }
+}
+
+TEST_F(ReshardClusterTest, AdminTrafficNeverGoesThroughAnHttpProxy) {
+  StartShards(2);
+  setenv("http_proxy", "http://127.0.0.1:1", 1);
+  setenv("https_proxy", "http://127.0.0.1:1", 1);
+  setenv("grpc_proxy", "http://127.0.0.1:1", 1);
+  auto result = Run(Mode::kMove, {5}, 0, 1);
+  unsetenv("http_proxy");
+  unsetenv("https_proxy");
+  unsetenv("grpc_proxy");
+  EXPECT_TRUE(result.ok) << result.error;
 }
 
 TEST_F(ReshardClusterTest, AWrongTokenFailsCleanlyAndNeverAppearsInTheOutput) {

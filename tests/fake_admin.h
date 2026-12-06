@@ -82,6 +82,10 @@ class FakeCluster : public kvstore::AdminClient {
   std::vector<std::string> log;  // "<shard> <KIND> slot=<s> peer=<p> ver=<v>" per received command
   int unknown_endpoint_calls = 0;
   int not_leader_replies = 0;
+  // Hostile replies: applied to every OK reply of that kind.
+  std::function<void(uint32_t shard, int node, v1::GetSlotMapResponse&)> tamper_map;
+  std::function<void(v1::ScanSlotResponse&)> tamper_scan;
+  std::function<void(v1::SlotChecksumResponse&)> tamper_checksum;
   std::string hint_override;  // NOT_LEADER hint to send instead of the leader's address
 
   // Direct (no RPC) data access for test setup and the invariant checker.
@@ -127,6 +131,16 @@ class FakeCluster : public kvstore::AdminClient {
       }
       if (writers > 1) {
         return "slot " + std::to_string(slot) + " is writable on " + std::to_string(writers) +
+               " shards";
+      }
+      int readers = 0;
+      for (const Shard& s : shards_) {
+        if (s.table.Serves(slot, false) == kvstore::ServeResult::kServe) {
+          ++readers;
+        }
+      }
+      if (readers > 1) {  // e.g. the target committed before the source's handoff
+        return "slot " + std::to_string(slot) + " is readable on " + std::to_string(readers) +
                " shards";
       }
     }
@@ -207,6 +221,9 @@ class FakeCluster : public kvstore::AdminClient {
       bytes += key.size() + value.size();
       response.set_next_cursor(key);
     }
+    if (tamper_scan) {
+      tamper_scan(response);
+    }
     if (f == Fault::kLoseReply) {
       response.Clear();
       response.set_code(v1::TIMEOUT);
@@ -240,6 +257,9 @@ class FakeCluster : public kvstore::AdminClient {
     response.set_code(v1::OK);
     response.set_count(s.data.at(request.slot()).size());
     response.set_crc(crc);
+    if (tamper_checksum) {
+      tamper_checksum(response);
+    }
     if (f == Fault::kLoseReply) {
       response.Clear();
       response.set_code(v1::TIMEOUT);
@@ -296,6 +316,9 @@ class FakeCluster : public kvstore::AdminClient {
     response.set_shard_id(shard);
     for (uint32_t slot = 0; slot < 256; ++slot) {
       *response.add_slots() = Entry(use->Info(slot));
+    }
+    if (tamper_map) {
+      tamper_map(shard, node, response);
     }
     return response;
   }

@@ -62,6 +62,14 @@ struct ReshardConfig {
   std::chrono::milliseconds backoff_min{50};
   std::chrono::milliseconds backoff_max{1000};
   uint32_t page_bytes = 262144;  // ScanSlot max_bytes
+  // Bounds on what a (possibly hostile or confused) source may make the copy do. A page may exceed
+  // page_bytes by one entry (about 1 MiB); more is refused. Empty pages that are not the last count
+  // too: more than 8 in a row abort the move.
+  uint64_t max_pages = 1000000;
+  uint64_t max_bytes = uint64_t{1} << 36;
+  // Wall clock for one Run. Past it a move that has not reached the handoff is rolled back (the
+  // rollback itself is not cut short) and one that has stops where it is, to be resumed.
+  std::chrono::milliseconds deadline{3600000};
   // One human readable line per event, never containing the token.
   std::function<void(const std::string&)> progress;
   // Test hook: called after a protocol step completed ("import-begin", "export-begin",
@@ -92,6 +100,9 @@ class Resharder {
   struct Result {
     bool ok = false;
     std::string error;
+    // One line for the operator on failure: "rolled back cleanly ...", "state unknown, run
+    // --resume ..." or "past the point of no return, run --resume ...". Empty when nothing changed.
+    std::string note;
   };
 
   Resharder(ShardMap map, AdminClient& client, ReshardConfig config = {});

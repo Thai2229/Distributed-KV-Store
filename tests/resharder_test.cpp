@@ -5,8 +5,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -357,6 +360,8 @@ TEST_F(ReshardTest, IfNeitherHandoffNorTheSourceAbortAnswersTheTargetIsLeftAlone
   auto result = Run(Mode::kMove, {kSlot}, 0, 1);
   EXPECT_FALSE(result.ok);
   EXPECT_TRUE(Contains(result.error, "resume")) << result.error;
+  EXPECT_TRUE(Contains(result.error, "HANDOFF")) << result.error;  // the original failure is kept
+  EXPECT_TRUE(Contains(result.note, "unknown")) << result.note;
   EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
   EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
   EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kExporting);
@@ -660,6 +665,214 @@ TEST_F(ReshardTest, ResumeAfterTheHandoffRefusesToCommitIfTheCopyNoLongerMatches
   EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
   EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
   EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kHandedOff);
+}
+
+// ---- hostile or confused replies ----
+
+TEST_F(ReshardTest, ATargetFarAheadOfTheSourceIsRefusedWithoutFreezingTheSlot) {
+  fake_->Direct(1, kvstore::SlotCommand::kImportBegin, kSlot, 0, 12);
+  fake_->Direct(1, kvstore::SlotCommand::kImportAbort, kSlot, 0, 12);
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_FALSE(Sent("0 EXPORT_BEGIN"));
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kOwned);
+}
+
+TEST_F(ReshardTest, ASmallVerGapIsCaughtUpBeforeTheMove) {
+  fake_->Direct(1, kvstore::SlotCommand::kImportBegin, kSlot, 0, 6);
+  fake_->Direct(1, kvstore::SlotCommand::kImportAbort, kSlot, 0, 6);
+  SeedKeys(0, kSlot, 3);
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, AReplicaReportingAnAbsurdVerIsIgnored) {
+  SeedKeys(0, kSlot, 3);
+  fake_->tamper_map = [](uint32_t shard, int node, kvstore::v1::GetSlotMapResponse& response) {
+    if (shard == 0 && node == 1) {
+      for (auto& entry : *response.mutable_slots()) {
+        entry.set_ver(uint64_t{1} << 62);
+      }
+    }
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_LT(fake_->Info(0, kSlot).ver, 100U);
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, IfEveryReplicaReportsAnAbsurdVerNothingIsSent) {
+  fake_->tamper_map = [](uint32_t, int, kvstore::v1::GetSlotMapResponse& response) {
+    for (auto& entry : *response.mutable_slots()) {
+      entry.set_ver((uint64_t{1} << 40) + 1);
+    }
+  };
+  EXPECT_FALSE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  EXPECT_TRUE(fake_->log.empty());
+}
+
+TEST_F(ReshardTest, AReplicaOfAnotherShardIsNotBelievedAndNothingIsSent) {
+  Init(4);
+  std::string spec;
+  for (uint32_t s = 0; s < 4; ++s) {
+    uint32_t real = s ^ 1U;  // the spec names shard s's endpoints as those of shard s^1
+    if (s > 0) {
+      spec += ";";
+    }
+    spec += std::to_string(s) + "=" + fake_->Addr(real, 0) + "," + fake_->Addr(real, 1) + "," +
+            fake_->Addr(real, 2);
+  }
+  auto map = kvstore::ShardMap::Parse(spec);
+  ASSERT_TRUE(map.has_value());
+  Resharder resharder(*map, *fake_, config_);
+  auto result = resharder.Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(fake_->log.empty());
+}
+
+class ReshardHostileSourceTest : public ReshardTest {
+ protected:
+  void Hostile(const std::string& want_error) {
+    SeedKeys(0, kSlot, 12);
+    auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(Contains(result.error, want_error)) << result.error;
+    EXPECT_TRUE(Contains(result.note, "rolled back")) << result.note;
+    fake_->tamper_scan = nullptr;
+    ExpectQuiet(0, 1);
+    EXPECT_FALSE(Sent("0 HANDOFF"));
+  }
+};
+
+TEST_F(ReshardHostileSourceTest, ASourceThatNeverEndsThePagesHitsThePageCap) {
+  config_.max_pages = 20;
+  fake_->tamper_scan = [n = 0](kvstore::v1::ScanSlotResponse& page) mutable {
+    char cursor[16];
+    snprintf(cursor, sizeof(cursor), "z%08d", ++n);
+    page.clear_entries();
+    auto* entry = page.add_entries();
+    entry->set_key(cursor);
+    entry->set_value("x");
+    page.set_done(false);
+    page.set_next_cursor(cursor);
+  };
+  Hostile("pages");
+}
+
+TEST_F(ReshardHostileSourceTest, EmptyPagesThatAreNotTheLastHitTheirOwnCap) {
+  fake_->tamper_scan = [n = 0](kvstore::v1::ScanSlotResponse& page) mutable {
+    char cursor[16];
+    snprintf(cursor, sizeof(cursor), "z%08d", ++n);
+    page.clear_entries();
+    page.set_done(false);
+    page.set_next_cursor(cursor);
+  };
+  Hostile("empty");
+}
+
+TEST_F(ReshardHostileSourceTest, APageFarLargerThanRequestedIsRefused) {
+  fake_->tamper_scan = [](kvstore::v1::ScanSlotResponse& page) {
+    page.clear_entries();
+    auto* entry = page.add_entries();
+    entry->set_key("big");
+    entry->set_value(std::string(2U << 20, 'x'));
+    page.set_done(true);
+  };
+  Hostile("page");
+}
+
+TEST_F(ReshardHostileSourceTest, TheTotalBytesAreCapped) {
+  config_.max_bytes = 100;
+  Hostile("bytes");
+}
+
+TEST_F(ReshardHostileSourceTest, ARunPastItsDeadlineIsRolledBackNotAbandoned) {
+  config_.deadline = std::chrono::milliseconds(20);
+  fake_->tamper_scan = [](kvstore::v1::ScanSlotResponse&) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  };
+  Hostile("deadline");
+}
+
+TEST_F(ReshardTest, ASourceThatChangesStateOrVerDuringVerificationIsNotTrusted) {
+  for (int which = 0; which < 2; ++which) {
+    SCOPED_TRACE(which);
+    Init(2);
+    SeedKeys(0, kSlot, 6);
+    fake_->tamper_checksum = [which](kvstore::v1::SlotChecksumResponse& response) {
+      auto* state = response.mutable_slot_state();
+      if (which == 0 && state->state() == kvstore::v1::SLOT_EXPORTING) {
+        state->set_ver(state->ver() + 1);
+      }
+      if (which == 1 && state->state() == kvstore::v1::SLOT_IMPORTING) {
+        state->set_ver(state->ver() + 5);
+      }
+    };
+    auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(Contains(result.error, "changed state")) << result.error;
+    fake_->tamper_checksum = nullptr;
+    ExpectQuiet(0, 1);
+  }
+}
+
+TEST_F(ReshardTest, ARollbackThatFindsTheHandoffAppliedStillVerifiesBeforeCommitting) {
+  SeedKeys(0, kSlot, 10);
+  bool aborting = false;
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == "EXPORT_ABORT") {
+      aborting = true;
+    }
+    if (call.kind == "HANDOFF") {
+      fake_->At(1).data[kSlot].begin()->second = "corrupted";
+      return Fault::kLoseReply;
+    }
+    if (call.kind == "GetSlotMap" && !aborting && call.nth > 6) {
+      return Fault::kDown;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "checksum")) << result.error;
+  EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kHandedOff);
+}
+
+TEST_F(ReshardTest, AnUnexpectedExceptionBecomesAnErrorWithAResumeNote) {
+  fake_->fault = [](const Call& call) -> Fault {
+    if (call.kind == "ScanSlot") {
+      throw std::runtime_error("boom");
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "boom")) << result.error;
+  EXPECT_TRUE(Contains(result.note, "--resume")) << result.note;
+}
+
+TEST_F(ReshardTest, TheInvariantCheckerFlagsACommitBeforeTheHandoff) {
+  fake_->Direct(1, kvstore::SlotCommand::kImportBegin, kSlot, 0, 2);
+  fake_->Direct(0, kvstore::SlotCommand::kExportBegin, kSlot, 1, 2);
+  EXPECT_EQ(fake_->CheckInvariants(), "");
+  fake_->Direct(1, kvstore::SlotCommand::kImportCommit, kSlot, 0, 2);
+  EXPECT_TRUE(Contains(fake_->CheckInvariants(), "readable"));
+}
+
+TEST_F(ReshardTest, FailureNotesTellWhatState) {
+  SeedKeys(0, kSlot, 4);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "IMPORT_COMMIT") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  auto forward = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_TRUE(Contains(forward.note, "point of no return")) << forward.note;
+  EXPECT_TRUE(Contains(forward.note, "--resume"));
 }
 
 // ---- three shards ----
