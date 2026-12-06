@@ -46,6 +46,12 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 2. `RaftNode::Propose` appends it and replicates it.
 3. When the entry commits and applies, the waiting request is released. If the entry at that index is a different request's, because leadership changed, the caller gets UNAVAILABLE rather than a false OK.
 
+## Sharding
+
+The keyspace is split over N independent Raft clusters. `SlotOf` (FNV-1a modulo 256) gives a key's slot, and shard i of N owns slots [i*256/N, (i+1)*256/N). `ShardMap` holds the endpoints of each shard. `ShardedClient` keeps one `KvClient` per shard and routes each call by `ShardOf(key)`, so leader following and retries stay inside a shard.
+
+A `kvserver` started with `--shard-id` and `--shard-count` checks the key of every Put, Get and Delete after admission and answers WRONG_SHARD for a key it does not own. Clients never retry or redirect on WRONG_SHARD, because it means the client's map and the cluster disagree. Status reports the node's shard id and count. Shards share nothing: there is no cross-shard transaction, no resharding, and the shard flags are not persisted.
+
 ## Testing
 
 Snapshot tests cover each crash window of a compaction and install, and `scripts/chaos.py` kills and restarts real processes across a compaction. Raft tests run on a fake network that can drop, delay and partition. The suite was also run under ASan, UBSan and (for non-gRPC tests) TSan, and repeated with every core loaded. Fuzz runs sent about 657,000 malformed AppendEntries messages and checked that the commit index never passed the log and committed entries never changed.

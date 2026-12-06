@@ -91,6 +91,12 @@ struct KvClient::Impl {
         Result result;
         result.error = endpoint + ": invalid argument";
         return result;
+      } else if (resp.code() == v1::WRONG_SHARD) {
+        Result result;
+        result.error = endpoint +
+                       ": wrong shard: this node does not own the key; check that the client's "
+                       "shard map matches the cluster";
+        return result;
       } else if (resp.code() == v1::NOT_LEADER) {
         last_error = endpoint + ": not leader";
         const std::string& hint = resp.leader_address();
@@ -215,6 +221,8 @@ KvClient::StatusInfo KvClient::Status(const std::string& endpoint) {
   info.leader_id = resp.leader_id();
   info.commit_index = resp.commit_index();
   info.last_log_index = resp.last_log_index();
+  info.shard_id = resp.shard_id();
+  info.shard_count = resp.shard_count();
   return info;
 }
 

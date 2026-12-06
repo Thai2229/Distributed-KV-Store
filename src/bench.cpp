@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kvstore/sharded_client.h"
 #include "kvstore/thread_pool.h"
 
 namespace kvstore {
@@ -31,7 +32,8 @@ double SortedPercentile(const std::vector<double>& sorted, double p) {
   return sorted.at(static_cast<std::size_t>(rank) - 1);
 }
 
-ThreadStats RunWorker(KvClient& client, const BenchConfig& config, std::size_t id) {
+template <class Client>
+ThreadStats RunWorker(Client& client, const BenchConfig& config, std::size_t id) {
   std::size_t count = config.ops / config.threads;
   if (id < config.ops % config.threads) {
     ++count;
@@ -65,7 +67,8 @@ ThreadStats RunWorker(KvClient& client, const BenchConfig& config, std::size_t i
 
 }  // namespace
 
-BenchResult RunBench(KvClient& client, const BenchConfig& config) {
+template <class Client>
+BenchResult RunBenchImpl(Client& client, const BenchConfig& config) {
   if (config.threads == 0 || config.key_space == 0 || config.ops == 0) {
     throw std::invalid_argument("bench needs threads, key_space and ops > 0");
   }
@@ -97,6 +100,14 @@ BenchResult RunBench(KvClient& client, const BenchConfig& config) {
   result.p50_us = SortedPercentile(all, 50);
   result.p99_us = SortedPercentile(all, 99);
   return result;
+}
+
+BenchResult RunBench(KvClient& client, const BenchConfig& config) {
+  return RunBenchImpl(client, config);
+}
+
+BenchResult RunBench(ShardedClient& client, const BenchConfig& config) {
+  return RunBenchImpl(client, config);
 }
 
 double Percentile(std::vector<double> samples_us, double p) {

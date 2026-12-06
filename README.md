@@ -15,7 +15,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 334 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
+The 387 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
 
 ## Run a 3-node cluster
 
@@ -42,6 +42,34 @@ Install with `pip install -r python/requirements.txt`, then `cd python && python
 `python -m kvclient --endpoints a:50051,b:50051 put|get|delete|status` uses the same exit codes as `kvctl`.
 Requires Python 3.10 or newer (CI runs 3.12). Run `python -m pytest python/tests`. Set `KV_BUILD_DIR` to a build directory with `kvserver` to also run the 3-node integration test.
 
+## Sharding
+
+Sharding splits the keyspace over several independent clusters. Each shard is its own Raft cluster. The client hashes every key (FNV-1a) into one of 256 slots, maps the slot to a shard, and sends the request to that shard's nodes.
+
+To start two shards of three nodes each, give every node its shard flags and list only the peers of its own shard:
+
+```bash
+# shard 0
+kvserver --id 1 --listen 127.0.0.1:50051 --data-dir /tmp/s0n1 --shard-id 0 --shard-count 2 --peers 2=127.0.0.1:50052,3=127.0.0.1:50053
+# ... nodes 2 and 3 the same way, then shard 1 on ports 50061 to 50063 with --shard-id 1 --shard-count 2
+
+S="0=127.0.0.1:50051,127.0.0.1:50052,127.0.0.1:50053;1=127.0.0.1:50061,127.0.0.1:50062,127.0.0.1:50063"
+kvctl --shards "$S" put greeting hello
+kvctl --shards "$S" get greeting
+kvctl --shards "$S" status
+```
+
+`--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
+
+Limits:
+
+- The map is static. There is no resharding or rebalancing, and changing the shard count means a new cluster.
+- There are no multi-key operations and no atomicity across shards.
+- Every node of one shard must use the same shard id. Check it with `kvctl status`.
+- The shard flags are not persisted, so pass them on every start.
+- There is no TLS or authentication.
+- The Python client does not route by shard yet. It only reports WRONG_SHARD as an error.
+
 ## Benchmark and chaos test
 
 ```bash
@@ -62,6 +90,7 @@ Every write waits for an fsync on a majority, so this is bounded by disk latency
 ## Known limits
 
 - No TLS or peer authentication.
+- Sharding is static and has no cross-shard operations (see Sharding).
 - Compaction still pauses the applier while the store is copied. That takes about a second at the 256 MiB cap (measured 0.35 to 1.3 s). Serializing and writing run on a snapshot thread. A snapshot in flight holds the store plus one copy until serialization ends, and then the serialized string. The peak is about 2x the store plus the string, and steady RSS returns after the copy is released. A follower needs about 3x the store size in memory to install one. Stop() waits for an in-flight serializer (about 3.5 s at 200 MiB). A store over 256 MiB or 4M entries never compacts, so its log grows.
 - Because there is no peer authentication, a client that claims a peer id can replace a node's whole state with an InstallSnapshot.
 - The commit index is not persisted, and membership is fixed at startup.

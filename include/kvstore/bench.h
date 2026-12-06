@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "kvstore/kv_client.h"
+#include "kvstore/sharded_client.h"
 
 namespace kvstore {
 
@@ -26,6 +27,7 @@ struct BenchResult {
 
 // Runs config.ops operations on a ThreadPool; errors are counted, never thrown.
 BenchResult RunBench(KvClient& client, const BenchConfig& config);
+BenchResult RunBench(ShardedClient& client, const BenchConfig& config);
 
 // Nearest-rank percentile, p in (0, 100]; empty input gives 0.
 double Percentile(std::vector<double> samples_us, double p);

@@ -1,17 +1,20 @@
 #include <charconv>
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "kvstore/bench.h"
 #include "kvstore/kv_client.h"
 #include "kvstore/kv_server.h"
+#include "kvstore/shard_map.h"
+#include "kvstore/sharded_client.h"
 
 namespace {
 
 constexpr const char* kUsage =
-    "usage: kvctl --endpoints host:port,... [--timeout-ms N] "
+    "usage: kvctl (--endpoints host:port,... | --shards \"0=h:p,h:p;1=h:p,h:p\") [--timeout-ms N] "
     "put KEY VALUE | get KEY | delete KEY | status |\n"
     "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n";
 
@@ -48,7 +51,8 @@ bool SplitEndpoints(const std::string& text, std::vector<std::string>& out) {
   return true;
 }
 
-int RunBenchCommand(kvstore::KvClient& client, const std::vector<std::string>& args) {
+template <class Client>
+int RunBenchCommand(Client& client, const std::vector<std::string>& args) {
   kvstore::BenchConfig config;
   for (std::size_t i = 0; i < args.size(); i += 2) {
     std::string flag = args[i];
@@ -82,71 +86,9 @@ int RunBenchCommand(kvstore::KvClient& client, const std::vector<std::string>& a
   return 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  std::vector<std::string> args(argv + 1, argv + argc);
-  std::vector<std::string> endpoints;
-  int timeout_ms = 1000;
-  bool timeout_set = false;
-  std::size_t i = 0;
-  for (; i < args.size() && args[i].starts_with("--"); i += 2) {
-    if (args[i] == "--help") {
-      std::cout << kUsage;
-      return 0;
-    }
-    if (args[i] == "--") {
-      ++i;
-      break;
-    }
-    if (i + 1 >= args.size()) {
-      return Usage("missing value for " + args[i]);
-    }
-    if (args[i] == "--endpoints" && endpoints.empty() && SplitEndpoints(args[i + 1], endpoints)) {
-      continue;
-    }
-    if (args[i] == "--timeout-ms" && !timeout_set &&
-        Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
-      timeout_set = true;
-      continue;
-    }
-    return Usage("invalid flag or value: " + args[i] + " " + args[i + 1]);
-  }
-  if (endpoints.empty() || i >= args.size()) {
-    return Usage("--endpoints and a command are required");
-  }
-  const std::string& command = args[i];
-  std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
-  bool shape_ok = (command == "put" && rest.size() == 2) ||
-                  ((command == "get" || command == "delete") && rest.size() == 1) ||
-                  (command == "status" && rest.empty()) || command == "bench";
-  if (!shape_ok) {
-    return Usage("bad command or arguments: " + command);
-  }
-  std::chrono::milliseconds timeout(timeout_ms);
-  kvstore::KvClient client(endpoints, timeout, timeout * 5);
-  if (command == "bench") {
-    return RunBenchCommand(client, rest);
-  }
-  if (command == "status") {
-    int failures = 0;
-    for (const auto& endpoint : endpoints) {
-      auto s = client.Status(endpoint);
-      if (!s.ok) {
-        std::cerr << endpoint << " error: " << s.error << "\n";
-        ++failures;
-        continue;
-      }
-      std::cout << endpoint << " node=" << s.node_id << " role=" << s.role << " term=" << s.term
-                << " leader=" << s.leader_id << " commit=" << s.commit_index
-                << " last_log=" << s.last_log_index << "\n";
-    }
-    if (failures == static_cast<int>(endpoints.size())) {
-      std::cerr << "kvctl: no endpoint reachable\n";
-      return 1;
-    }
-    return 0;
-  }
+template <class Client>
+int RunKeyCommand(Client& client, const std::string& command,
+                  const std::vector<std::string>& rest) {
   kvstore::KvClient::Result result;
   if (command == "put") {
     result = client.Put(rest[0], rest[1]);
@@ -173,6 +115,132 @@ int main(int argc, char** argv) {
     std::cout << "not found (possibly deleted by an earlier attempt)\n";
   } else {
     std::cout << "not found\n";
+  }
+  return 0;
+}
+
+// Prints one line per reachable node (errors to stderr); returns how many nodes failed.
+int PrintStatus(const std::string& endpoint, const kvstore::KvClient::StatusInfo& s) {
+  if (!s.ok) {
+    std::cerr << endpoint << " error: " << s.error << "\n";
+    return 1;
+  }
+  // shard_count 0 means a server from before sharding: one shard.
+  uint32_t shard_count = s.shard_count;
+  if (shard_count == 0) {
+    shard_count = 1;
+  }
+  std::cout << endpoint << " node=" << s.node_id << " role=" << s.role << " term=" << s.term
+            << " leader=" << s.leader_id << " commit=" << s.commit_index
+            << " last_log=" << s.last_log_index << " shard=" << s.shard_id << "/" << shard_count
+            << "\n";
+  return 0;
+}
+
+int NoEndpointReachable() {
+  std::cerr << "kvctl: no endpoint reachable\n";
+  return 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::vector<std::string> args(argv + 1, argv + argc);
+  std::vector<std::string> endpoints;
+  std::optional<kvstore::ShardMap> shard_map;
+  int timeout_ms = 1000;
+  bool timeout_set = false;
+  std::size_t i = 0;
+  for (; i < args.size() && args[i].starts_with("--"); i += 2) {
+    if (args[i] == "--help") {
+      std::cout << kUsage;
+      return 0;
+    }
+    if (args[i] == "--") {
+      ++i;
+      break;
+    }
+    if (i + 1 >= args.size()) {
+      return Usage("missing value for " + args[i]);
+    }
+    if (args[i] == "--endpoints" && endpoints.empty() && SplitEndpoints(args[i + 1], endpoints)) {
+      continue;
+    }
+    if (args[i] == "--shards" && !shard_map.has_value()) {
+      shard_map = kvstore::ShardMap::Parse(args[i + 1]);
+      if (!shard_map.has_value()) {
+        return Usage(
+            "invalid --shards: expected \"0=host:port,...;1=host:port,...\" with "
+            "consecutive shard ids, 1 to 64 shards and no duplicate endpoints");
+      }
+      continue;
+    }
+    if (args[i] == "--timeout-ms" && !timeout_set &&
+        Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
+      timeout_set = true;
+      continue;
+    }
+    return Usage("invalid flag or value: " + args[i] + " " + args[i + 1]);
+  }
+  if (!endpoints.empty() && shard_map.has_value()) {
+    return Usage("--endpoints and --shards cannot be used both at once");
+  }
+  if ((endpoints.empty() && !shard_map.has_value()) || i >= args.size()) {
+    return Usage("--endpoints (or --shards) and a command are required");
+  }
+  const std::string& command = args[i];
+  std::vector<std::string> rest(args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
+  bool shape_ok = (command == "put" && rest.size() == 2) ||
+                  ((command == "get" || command == "delete") && rest.size() == 1) ||
+                  (command == "status" && rest.empty()) || command == "bench";
+  if (!shape_ok) {
+    return Usage("bad command or arguments: " + command);
+  }
+  std::chrono::milliseconds timeout(timeout_ms);
+  if (shard_map.has_value()) {
+    kvstore::ShardedClient client(*shard_map, timeout, timeout * 5);
+    if (command == "bench") {
+      return RunBenchCommand(client, rest);
+    }
+    if (command != "status") {
+      return RunKeyCommand(client, command, rest);
+    }
+    int failures = 0;
+    int total = 0;
+    bool dead_shard = false;
+    auto all = client.Status();
+    for (std::size_t shard = 0; shard < all.size(); ++shard) {
+      std::cout << "shard " << shard << "\n";
+      const auto& shard_endpoints = shard_map->Endpoints(static_cast<uint32_t>(shard));
+      int shard_failures = 0;
+      for (std::size_t n = 0; n < all[shard].size(); ++n) {
+        shard_failures += PrintStatus(shard_endpoints[n], all[shard][n]);
+        ++total;
+      }
+      failures += shard_failures;
+      if (shard_failures == static_cast<int>(all[shard].size())) {
+        dead_shard = true;
+      }
+    }
+    // A shard with no reachable node must not look healthy.
+    if (failures == total || dead_shard) {
+      return NoEndpointReachable();
+    }
+    return 0;
+  }
+  kvstore::KvClient client(endpoints, timeout, timeout * 5);
+  if (command == "bench") {
+    return RunBenchCommand(client, rest);
+  }
+  if (command != "status") {
+    return RunKeyCommand(client, command, rest);
+  }
+  int failures = 0;
+  for (const auto& endpoint : endpoints) {
+    failures += PrintStatus(endpoint, client.Status(endpoint));
+  }
+  if (failures == static_cast<int>(endpoints.size())) {
+    return NoEndpointReachable();
   }
   return 0;
 }
