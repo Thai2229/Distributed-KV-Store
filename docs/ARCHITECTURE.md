@@ -38,6 +38,7 @@ The implementation follows the Raft paper, sections 5.2 to 5.4, and the thesis s
 - The node mutex is never held across a transport call or the apply callback.
 - `KvStore` uses a `std::shared_mutex`: many readers, one writer.
 - Client Put, Get and Delete share a cap of 32 in-flight calls. Excess calls get UNAVAILABLE immediately, and Raft and Status traffic stays served.
+- Metrics are relaxed atomic counters in `KvServer` (client outcomes and latency histograms) and `RaftNode` (elections, snapshots, applied entries), so counting takes no lock. Status adds the gauges from the existing accessors.
 - Every peer RPC has a deadline, 300 ms by default, so a hung peer cannot stall heartbeats.
 
 ## Server write path

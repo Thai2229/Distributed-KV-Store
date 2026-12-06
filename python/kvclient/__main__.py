@@ -1,4 +1,4 @@
-"""CLI: python -m kvclient --endpoints a,b,c put|get|delete|status. Exit codes match kvctl."""
+"""CLI: python -m kvclient --endpoints a,b,c put|get|delete|status|metrics. Exit codes match kvctl."""
 import argparse
 import os
 import sys
@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from .client import KvClient, KvError
+
+BOUNDS = ["1000", "5000", "20000", "100000", "500000", "inf"]
 
 
 class Once(argparse.Action):
@@ -34,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("get").add_argument("key")
     sub.add_parser("delete").add_argument("key")
     sub.add_parser("status")
+    sub.add_parser("metrics")
     return parser
 
 
@@ -45,7 +48,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("invalid --endpoints or --timeout-ms")
     timeout = args.timeout_ms / 1000
     client = KvClient(endpoints, timeout, timeout * 5)
-    if args.command == "status":
+    if args.command in ("status", "metrics"):
         failures = 0
         for endpoint in endpoints:
             try:
@@ -53,6 +56,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             except KvError as e:
                 print(f"{endpoint} error: {e}", file=sys.stderr)
                 failures += 1
+                continue
+            if args.command == "metrics":
+                for name, value in s.metrics.items():
+                    if isinstance(value, list):
+                        for bound, count in zip(BOUNDS, value, strict=True):
+                            print(f"{endpoint} {name.replace('_buckets', '_us_le_')}{bound}={count}")
+                    else:
+                        print(f"{endpoint} {name}={value}")
                 continue
             print(f"{endpoint} node={s.node_id} role={s.role} term={s.term} leader={s.leader_id} "
                   f"commit={s.commit_index} last_log={s.last_log_index}")

@@ -41,6 +41,7 @@ class StatusInfo:
     leader_id: int  # -1 if unknown
     commit_index: int
     last_log_index: int
+    metrics: dict[str, Any]  # counters and gauges as ints, <op>_latency_buckets as lists of 6 ints
 
 
 def _plausible(hint: str) -> bool:
@@ -126,7 +127,15 @@ class KvClient:
             raise KvError(f"{endpoint}: {e.details()}") from e
         if resp.code != kv_pb2.OK:
             raise KvError(f"{endpoint}: node returned an error code")
-        return StatusInfo(resp.node_id, resp.role, resp.term, resp.leader_id, resp.commit_index, resp.last_log_index)
+        metrics: dict[str, Any] = {}
+        for field in kv_pb2.Metrics.DESCRIPTOR.fields:
+            value = getattr(resp.metrics, field.name)
+            if field.name.endswith("_buckets"):
+                value = list(value) + [0] * (6 - len(value))
+            metrics[field.name] = value
+        return StatusInfo(
+            resp.node_id, resp.role, resp.term, resp.leader_id, resp.commit_index, resp.last_log_index, metrics
+        )
 
     def _stub(self, endpoint: str) -> Any:
         with self._lock:
