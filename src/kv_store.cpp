@@ -32,7 +32,8 @@ std::uint64_t GetLe(std::string_view data, std::size_t off, int bytes) {
 }
 
 void CheckSnapshotLimits(std::size_t entries, std::uint64_t bytes) {
-  if (entries > kMaxSnapshotEntries || bytes > kMaxSnapshotBytes) {
+  // Serialized size: 8 byte count, then 8 bytes of lengths per entry (see SerializeMap).
+  if (entries > kMaxSnapshotEntries || bytes + 8 * entries + 8 > kMaxSnapshotBytes) {
     throw std::runtime_error("store too large to snapshot");
   }
 }

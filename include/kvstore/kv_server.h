@@ -45,11 +45,13 @@ struct ServerConfig {
 //    per entry under the Raft lock.
 //  - Anyone who claims a peer id can replace the whole state machine and the commit index with an
 //    InstallSnapshot (no authentication).
-//  - Snapshot memory: a leader holds the store plus one in-memory copy while a snapshot is in
-//    flight, and the serialized bytes while it writes; a follower needs about 3x during an install
+//  - Snapshot memory: a leader in a snapshot holds the store plus one copy until serialization
+//    ends, and then the serialized string. The peak is about 2x the store plus the string. Steady
+//    RSS returns after the copy is released. A follower needs about 3x during an install
 //    (incoming buffer, restored copy, copy of the old state).
-//  - Compaction pauses applies only for the in-memory copy (O(store), roughly hundreds of ms at
-//    hundreds of MiB); serializing and writing the file run on a snapshot thread.
+//  - Compaction still pauses the applier while the store is copied: about a second at the 256 MiB
+//    cap (measured 0.35 to 1.3 s). Serializing and writing the file run on a snapshot thread.
+//    Stop() waits for an in-flight serializer (about 3.5 s at 200 MiB).
 //  - A store over 256 MiB or 4M entries never compacts and the log grows (a line on stderr says
 //  so).
 //  - Log compaction is configurable (RaftConfig::snapshot_threshold, 0 = off). A Put covered by an

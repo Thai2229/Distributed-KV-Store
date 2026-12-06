@@ -6,6 +6,9 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -564,10 +567,16 @@ void RaftNode::SnapshotLoop() {
     if (stop_ || !snapshot_job_.has_value()) {
       return;
     }
-    SnapshotJob job = std::move(*snapshot_job_);
-    snapshot_job_.reset();
-    lock.unlock();
-    RunSnapshot(job);
+    {
+      // Scoped: the job must not be destroyed under mutex_.
+      SnapshotJob job = std::move(*snapshot_job_);
+      snapshot_job_.reset();
+      lock.unlock();
+      RunSnapshot(job);
+    }
+#ifdef __GLIBC__
+    malloc_trim(0);  // the freed map copy otherwise stays in the process (steady RSS was ~2x)
+#endif
     lock.lock();
     snapshot_busy_ = false;
     apply_cv_.notify_all();  // the applier may owe the next snapshot
@@ -585,6 +594,7 @@ void RaftNode::RunSnapshot(SnapshotJob& job) {
   std::unique_lock file_lock(snapshot_file_mutex_, std::defer_lock);
   try {
     std::string data = job.serialize();
+    job.serialize = nullptr;  // release the captured copy before waiting for the file lock
     file_lock.lock();
     lock.lock();
     bool stale = job.generation != install_generation_ || job.index <= snapshot_index_;
@@ -674,6 +684,9 @@ void RaftNode::InstallPending(std::unique_lock<std::mutex>& lock) {
         hooks_.installed(install.index);
         lock.lock();
       }
+    }
+    if (restored && stop_) {
+      ++install_generation_;  // the file is written: a late stale snapshot job must not replace it
     }
   }
   install_active_ = false;

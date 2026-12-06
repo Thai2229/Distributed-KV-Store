@@ -55,7 +55,7 @@ Every write waits for an fsync on a majority, so this is bounded by disk latency
 ## Known limits
 
 - No TLS or peer authentication.
-- Compaction pauses applies only while the store is copied in memory (hundreds of ms at hundreds of MiB); serializing and writing run on a snapshot thread. During a snapshot the leader holds the store plus one copy, and a follower needs about 3x the store size in memory to install one. A store over 256 MiB or 4M entries never compacts, so its log grows.
+- Compaction still pauses the applier while the store is copied. That takes about a second at the 256 MiB cap (measured 0.35 to 1.3 s). Serializing and writing run on a snapshot thread. A snapshot in flight holds the store plus one copy until serialization ends, and then the serialized string. The peak is about 2x the store plus the string, and steady RSS returns after the copy is released. A follower needs about 3x the store size in memory to install one. Stop() waits for an in-flight serializer (about 3.5 s at 200 MiB). A store over 256 MiB or 4M entries never compacts, so its log grows.
 - Because there is no peer authentication, a client that claims a peer id can replace a node's whole state with an InstallSnapshot.
 - The commit index is not persisted, and membership is fixed at startup.
 - Pre-vote stops a restarted or partitioned honest node from disrupting a healthy leader. It does not stop a malicious peer: a forged real vote can still depose a leader or push a node to the maximum term. During a rolling upgrade, an old node treats a pre-vote as a real vote, so upgrade all nodes together.
