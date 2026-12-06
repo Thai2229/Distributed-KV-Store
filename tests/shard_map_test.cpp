@@ -229,5 +229,25 @@ TEST(ShardMapParseTest, SpecLengthBound) {
   EXPECT_FALSE(ShardMap::Parse(spec_of_len(4097)).has_value());
 }
 
+TEST(ShardOfSlotFreeFunctionTest, MatchesParsedMapForEveryCountAndSlot) {
+  for (uint32_t count = 1; count <= 64; ++count) {
+    ShardMap map = MustParse(SpecFor(static_cast<int>(count)));
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+      ASSERT_EQ(ShardOfSlot(slot, count), map.ShardOfSlot(slot))
+          << "count " << count << " slot " << slot;
+    }
+  }
+}
+
+TEST(ShardOfSlotFreeFunctionTest, ThrowsOutOfRangeOnBadArguments) {
+  EXPECT_THROW(ShardOfSlot(kSlots, 3), std::out_of_range);
+  EXPECT_THROW(ShardOfSlot(UINT32_MAX, 3), std::out_of_range);
+  EXPECT_THROW(ShardOfSlot(uint32_t{0}, 0), std::out_of_range);
+  EXPECT_THROW(ShardOfSlot(uint32_t{0}, 65), std::out_of_range);
+  EXPECT_THROW(ShardOfSlot(uint32_t{0}, UINT32_MAX), std::out_of_range);
+  EXPECT_EQ(ShardOfSlot(kSlots - 1, 64), 63U);
+  EXPECT_EQ(ShardOfSlot(uint32_t{0}, 64), 0U);
+}
+
 }  // namespace
 }  // namespace kvstore

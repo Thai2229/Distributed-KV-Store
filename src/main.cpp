@@ -1,5 +1,6 @@
 #include <charconv>
 #include <csignal>
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <set>
@@ -13,7 +14,9 @@ int Fail(const std::string& message) {
   std::cerr
       << "kvserver: " << message
       << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]"
-         " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]\n";
+         " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]"
+         " [--shard-id N (0..63, must be < --shard-count, default 0)"
+         " --shard-count N (1..64, default 1)]\n";
   return 2;
 }
 
@@ -57,6 +60,8 @@ int main(int argc, char** argv) {
   kvstore::ServerConfig config{0, "", {}, ""};
   std::string peers;
   int snapshot_threshold = 10000;
+  int shard_id = 0;
+  int shard_count = 1;
   std::set<std::string> seen;
   for (int i = 1; i < argc; i += 2) {
     std::string flag = argv[i];
@@ -68,6 +73,12 @@ int main(int argc, char** argv) {
       continue;
     }
     if (flag == "--snapshot-threshold" && ParseInt(value, 0, 100000000, snapshot_threshold)) {
+      continue;
+    }
+    if (flag == "--shard-id" && ParseInt(value, 0, 63, shard_id)) {
+      continue;
+    }
+    if (flag == "--shard-count" && ParseInt(value, 1, 64, shard_count)) {
       continue;
     }
     if (flag == "--listen" && ValidAddress(value, 0)) {
@@ -85,6 +96,11 @@ int main(int argc, char** argv) {
     return Fail("--id, --listen, --data-dir are required and --peers must be valid");
   }
 
+  if (shard_id >= shard_count) {
+    return Fail("--shard-id must be less than --shard-count");
+  }
+  config.shard_id = static_cast<uint32_t>(shard_id);
+  config.shard_count = static_cast<uint32_t>(shard_count);
   config.raft.snapshot_threshold = static_cast<uint64_t>(snapshot_threshold);
 
   // Block before Start() so every gRPC thread inherits the mask and sigwait gets the signal.
@@ -109,7 +125,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::cerr << "kvserver: node " << config.id << " listening on " << config.listen_address
-            << " (port " << server.Port() << ")\n";
+            << " (port " << server.Port() << ")";
+  if (config.shard_count > 1) {
+    std::cerr << " shard " << config.shard_id << "/" << config.shard_count;
+  }
+  std::cerr << "\n";
   int signal_number = 0;
   sigwait(&signals, &signal_number);
   server.Stop();

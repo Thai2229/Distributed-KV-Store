@@ -106,12 +106,16 @@ ShardMap ShardMap::Single() {
 
 uint32_t ShardMap::ShardCount() const { return static_cast<uint32_t>(shards_.size()); }
 
-uint32_t ShardMap::ShardOfSlot(uint32_t slot) const {
-  if (slot >= kSlots) {
-    throw std::out_of_range("slot out of range");
+uint32_t ShardOfSlot(uint32_t slot, uint32_t count) {
+  if (slot >= kSlots || count == 0 || count > kMaxShards) {
+    throw std::out_of_range("slot or shard count out of range");
   }
   // Smallest i with slot < (i+1)*kSlots/N, i.e. i = ((slot+1)*N - 1) / kSlots.
-  return ((slot + 1) * ShardCount() - 1) / kSlots;
+  return ((slot + 1) * count - 1) / kSlots;
+}
+
+uint32_t ShardMap::ShardOfSlot(uint32_t slot) const {
+  return kvstore::ShardOfSlot(slot, ShardCount());
 }
 
 uint32_t ShardMap::ShardOf(std::string_view key) const { return ShardOfSlot(SlotOf(key)); }

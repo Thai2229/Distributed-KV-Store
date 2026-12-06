@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -24,6 +25,8 @@ struct ServerConfig {
   std::map<int, std::string> peers;  // other nodes only: id -> host:port
   std::filesystem::path data_dir;
   RaftConfig raft = {};
+  uint32_t shard_id = 0;     // this node's cluster owns the slots of this shard
+  uint32_t shard_count = 1;  // 1..64; 1 means unsharded
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
   // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
@@ -59,6 +62,15 @@ struct ServerConfig {
 //  - Put/Get/Delete beyond kMaxConcurrentClientRequests in flight fail fast with UNAVAILABLE.
 //  - Invalid input (key empty or > kMaxKeyBytes, value > kMaxValueBytes) is INVALID_ARGUMENT
 //    before touching Raft.
+//  - Sharding (static): with shard_count > 1, a Put/Get/Delete whose key's slot belongs to another
+//    shard is answered WRONG_SHARD (no leader hint) by leaders and followers alike, after admission
+//    control and input validation and before Raft (so a wrong-shard request may get UNAVAILABLE
+//    under overload). The client's shard map disagrees with the cluster: do not retry. Ownership is
+//    enforced on the client path only; Raft entries from peers are trusted. Every member of one
+//    Raft group must use the same shard_id: a mismatch is a config error that is NOT detected. The
+//    shard map is static (no resharding). Shard flags are not persisted: restarting a data dir with
+//    a different --shard-id or --shard-count is accepted silently, and keys the node no longer owns
+//    stay in its log and snapshot and are unreachable (WRONG_SHARD).
 class KvServer {
  public:
   explicit KvServer(ServerConfig config);

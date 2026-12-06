@@ -1,6 +1,9 @@
 #pragma once
 
+#include <gtest/gtest.h>
+
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -35,12 +38,16 @@ class Cluster {
     kvstore::ServerConfig config{i + 1, Address(i), peers, dir_ / std::to_string(i)};
     config.raft = raft;
     config.request_timeout = request_timeout;
+    config.shard_id = shard_id;
+    config.shard_count = shard_count;
     auto& server = servers_.at(static_cast<std::size_t>(i));
     server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
   }
   std::chrono::milliseconds request_timeout{3000};
   kvstore::RaftConfig raft = kFast;  // used by the next Start()
+  uint32_t shard_id = 0;             // used by the next Start()
+  uint32_t shard_count = 1;
   void StartAll() {
     for (int i = 0; i < static_cast<int>(ports_.size()); ++i) {
       Start(i);
