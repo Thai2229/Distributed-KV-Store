@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "kv.grpc.pb.h"
+#include "kvstore/admin_token.h"
 #include "kvstore/grpc_transport.h"
 #include "kvstore/kv_store.h"
 #include "kvstore/shard_map.h"
@@ -37,6 +39,23 @@ constexpr char kOpDelete = 'D';
 constexpr uint64_t kMaxPreInitSkipLogs = 10;
 constexpr char kSlotTag = 'S';  // SlotCommand entries, see slot_table.h
 constexpr std::size_t kHeaderBytes = 1 + 8 + 8 + 8;
+// IMPORT_DATA entry: [0x49 'I'][u8 version = 1][u32 slot][u64 ver][u64 node id][u64 request seq]
+// [u32 count] then count x ([u32 klen][key][u32 vlen][value]), little endian, nothing after. ver is
+// the pending ver of the move (IMPORT_BEGIN's). node id and seq make every entry unique, so a
+// waiter can tell its own entry from another leader's at the same index.
+constexpr char kImportTag = 'I';
+constexpr char kImportVersion = 1;
+constexpr std::size_t kImportHeaderBytes = 1 + 1 + 4 + 8 + 8 + 8 + 4;
+constexpr std::size_t kImportEntryOverhead = 4 + 4;
+constexpr std::size_t kMaxSlotOutcomes = 4096;  // applied slot entries remembered for waiters
+constexpr std::size_t kOutcomeIdBytes = 64;     // prefix of the entry that identifies it
+static_assert(static_cast<int>(SlotCommand::kExportBegin) == v1::SLOT_CMD_EXPORT_BEGIN &&
+              static_cast<int>(SlotCommand::kExportAbort) == v1::SLOT_CMD_EXPORT_ABORT &&
+              static_cast<int>(SlotCommand::kHandoff) == v1::SLOT_CMD_HANDOFF &&
+              static_cast<int>(SlotCommand::kImportBegin) == v1::SLOT_CMD_IMPORT_BEGIN &&
+              static_cast<int>(SlotCommand::kImportCommit) == v1::SLOT_CMD_IMPORT_COMMIT &&
+              static_cast<int>(SlotCommand::kImportAbort) == v1::SLOT_CMD_IMPORT_ABORT &&
+              static_cast<int>(SlotCommand::kPurge) == v1::SLOT_CMD_PURGE);
 
 // Snapshot payload: [magic "KVSS"][u32 version = 1][u32 table length][SlotTable::Serialize()] then
 // KvStore::Serialize(). A payload that does not start with the magic is a legacy bare KvStore
@@ -48,6 +67,12 @@ constexpr std::size_t kSnapshotHeaderBytes = 4 + 4 + 4;
 
 void PutU64(std::string& out, uint64_t value) {
   for (int shift = 0; shift < 64; shift += 8) {
+    out.push_back(static_cast<char>(value >> shift));
+  }
+}
+
+void PutU32(std::string& out, uint32_t value) {
+  for (int shift = 0; shift < 32; shift += 8) {
     out.push_back(static_cast<char>(value >> shift));
   }
 }
@@ -81,6 +106,95 @@ std::string Encode(char op, uint64_t node, uint64_t seq, const std::string& key,
   command += value;
   return command;
 }
+
+bool ImportEntryOk(std::string_view key, std::string_view value, uint32_t slot) {
+  return !key.empty() && key.size() <= kMaxKeyBytes && value.size() <= kMaxValueBytes &&
+         SlotOf(key) == slot;
+}
+
+// Size of the IMPORT_DATA entry for these pairs.
+std::size_t ImportDataBytes(const google::protobuf::RepeatedPtrField<v1::KeyValue>& entries) {
+  std::size_t bytes = kImportHeaderBytes;
+  for (const v1::KeyValue& entry : entries) {
+    bytes += kImportEntryOverhead + entry.key().size() + entry.value().size();
+  }
+  return bytes;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (slot, ver, node, seq)
+std::string EncodeImportData(uint32_t slot, uint64_t ver, uint64_t node, uint64_t seq,
+                             const google::protobuf::RepeatedPtrField<v1::KeyValue>& entries) {
+  std::string out;
+  out.reserve(ImportDataBytes(entries));
+  out.push_back(kImportTag);
+  out.push_back(kImportVersion);
+  PutU32(out, slot);
+  PutU64(out, ver);
+  PutU64(out, node);
+  PutU64(out, seq);
+  PutU32(out, static_cast<uint32_t>(entries.size()));
+  for (const v1::KeyValue& entry : entries) {
+    PutU32(out, static_cast<uint32_t>(entry.key().size()));
+    out += entry.key();
+    PutU32(out, static_cast<uint32_t>(entry.value().size()));
+    out += entry.value();
+  }
+  return out;
+}
+
+struct ImportData {
+  uint32_t slot = 0;
+  uint64_t ver = 0;
+  std::vector<std::pair<std::string, std::string>> pairs;
+};
+
+// Strict: any deviation from the format or limits (also a key outside the slot) gives nullopt, so
+// every replica ignores the same entries.
+std::optional<ImportData> DecodeImportData(const std::string& in) {
+  if (in.size() < kImportHeaderBytes || in.size() > kMaxCommandBytes || in[0] != kImportTag ||
+      in[1] != kImportVersion) {
+    return std::nullopt;
+  }
+  ImportData data;
+  data.slot = GetU32(in, 2);
+  data.ver = GetU64(in, 6);
+  uint32_t count = GetU32(in, kImportHeaderBytes - 4);
+  if (data.slot >= kSlots || data.ver == 0 || count == 0 || count > kMaxImportBatchEntries) {
+    return std::nullopt;
+  }
+  std::size_t pos = kImportHeaderBytes;
+  for (uint32_t i = 0; i < count; ++i) {
+    std::array<std::string, 2> parts;
+    for (std::string& part : parts) {
+      if (in.size() - pos < 4) {
+        return std::nullopt;
+      }
+      std::size_t length = GetU32(in, pos);
+      pos += 4;
+      if (in.size() - pos < length) {
+        return std::nullopt;
+      }
+      part = in.substr(pos, length);
+      pos += length;
+    }
+    if (!ImportEntryOk(parts[0], parts[1], data.slot)) {
+      return std::nullopt;
+    }
+    data.pairs.emplace_back(std::move(parts[0]), std::move(parts[1]));
+  }
+  if (pos != in.size()) {
+    return std::nullopt;
+  }
+  return data;
+}
+
+// What applying one slot entry (SlotCommand or IMPORT_DATA) did, for the admin call waiting on it.
+struct SlotOutcome {
+  std::size_t size = 0;
+  std::string id;  // first kOutcomeIdBytes of the entry
+  bool applied = false;
+  SlotInfo info{SlotState::kUninit, 0, 0, 0};  // the slot right after the entry
+};
 
 // A request waiting for its own command to be applied. code is the apply-time verdict: OK, or
 // WRONG_SHARD / MIGRATING when the slot was not writable at the entry's log position (then the
@@ -152,6 +266,8 @@ struct ClientCounters {
   std::atomic<uint64_t> invalid{0};
   std::atomic<uint64_t> wrong_shard{0};
   std::atomic<uint64_t> migrating{0};
+  std::atomic<uint64_t> admin_ok{0};
+  std::atomic<uint64_t> admin_denied{0};
   OpStats put;
   OpStats get;
   OpStats del;
@@ -159,7 +275,9 @@ struct ClientCounters {
 
 }  // namespace
 
-struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
+struct KvServer::Impl : v1::RaftService::Service,
+                        v1::KvService::Service,
+                        v1::AdminService::Service {
   using Id = std::pair<uint64_t, uint64_t>;
   using Clock = std::chrono::steady_clock;
 
@@ -262,7 +380,9 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   std::unique_ptr<GrpcTransport> transport;
   std::unique_ptr<RaftNode> node;
   std::unique_ptr<grpc::Server> server;
-  std::atomic<std::size_t> in_flight{0};  // Put/Get/Delete calls being served
+  std::atomic<std::size_t> in_flight{0};          // Put/Get/Delete calls being served
+  std::atomic<std::size_t> admin_in_flight{0};    // AdminService calls being served
+  std::map<uint64_t, SlotOutcome> slot_outcomes;  // index -> outcome, newest kMaxSlotOutcomes
   ClientCounters counters;
 
   // Runs a client handler body, then counts its outcome once and its latency. A gRPC error status
@@ -304,8 +424,9 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   // Admission control: counts a client call, or reports that the cap is reached.
   struct Admission {
-    explicit Admission(std::atomic<std::size_t>& counter)
-        : counter_(counter), admitted(counter.fetch_add(1) < kMaxConcurrentClientRequests) {}
+    explicit Admission(std::atomic<std::size_t>& counter,
+                       std::size_t limit = kMaxConcurrentClientRequests)
+        : counter_(counter), admitted(counter.fetch_add(1) < limit) {}
     ~Admission() { counter_.fetch_sub(1); }
     Admission(const Admission&) = delete;
     Admission& operator=(const Admission&) = delete;
@@ -320,9 +441,27 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
         slot_entries[index] = command;
       }
       std::optional<SlotCommand> cmd = DecodeSlotCommand(command);
-      if (cmd.has_value() && table.Apply(*cmd) == ApplyResult::kApplied &&
-          cmd->kind == SlotCommand::kPurge) {
-        store.DeleteSlot(cmd->slot);
+      if (cmd.has_value()) {
+        bool applied = table.Apply(*cmd) == ApplyResult::kApplied;
+        // Deterministic on every replica: only an applied PURGE or IMPORT_ABORT touches the store.
+        // The aborted slot held nothing but imported keys: clients got MIGRATING while importing.
+        if (applied &&
+            (cmd->kind == SlotCommand::kPurge || cmd->kind == SlotCommand::kImportAbort)) {
+          store.DeleteSlot(cmd->slot);
+        }
+        RecordOutcome(index, command, applied, cmd->slot);
+      }
+    } else if (!command.empty() && command[0] == kImportTag) {
+      std::optional<ImportData> data = DecodeImportData(command);
+      if (data.has_value()) {
+        SlotInfo info = table.Info(data->slot);
+        bool applied = info.state == SlotState::kImporting && info.ver + 1 == data->ver;
+        if (applied) {
+          for (auto& [key, value] : data->pairs) {
+            store.Put(std::move(key), std::move(value));
+          }
+        }
+        RecordOutcome(index, command, applied, data->slot);
       }
     } else if (command.size() >= kHeaderBytes &&
                (command[0] == kOpPut || command[0] == kOpDelete) &&
@@ -360,6 +499,18 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     cv.notify_all();
   }
 
+  // Caller holds mutex. Slot must be < kSlots or the entry is not remembered.
+  void RecordOutcome(uint64_t index, const std::string& command, bool applied, uint32_t slot) {
+    if (slot >= kSlots) {
+      return;
+    }
+    slot_outcomes[index] = {command.size(), command.substr(0, kOutcomeIdBytes), applied,
+                            table.Info(slot)};
+    if (slot_outcomes.size() > kMaxSlotOutcomes) {
+      slot_outcomes.erase(slot_outcomes.begin());
+    }
+  }
+
   // A snapshot covers every index up to `index`: wake the waiters at once (their entry may be
   // gone).
   void Installed(uint64_t index) {
@@ -371,12 +522,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   }
 
   // Snapshot payload hooks. All run on the applier thread, the only mutator of table and store.
-  static void PutU32(std::string& out, uint32_t value) {
-    for (int shift = 0; shift < 32; shift += 8) {
-      out.push_back(static_cast<char>(value >> shift));
-    }
-  }
-
   std::string SnapshotHeader(const std::string& table_bytes) const {
     std::string out(kSnapshotMagic);
     PutU32(out, kSnapshotVersion);
@@ -658,6 +803,268 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     return grpc::Status::OK;
   }
 
+  // ---- AdminService ----
+
+  // True if the call carries exactly one x-admin-token equal to the configured token. Nothing is
+  // allowed without a configured token. The token is never logged.
+  bool AdminAllowed(const grpc::ServerContext* context) const {
+    const auto& metadata = context->client_metadata();
+    auto [first, last] = metadata.equal_range("x-admin-token");
+    if (config.admin_token.empty() || first == last || std::next(first) != last) {
+      return false;
+    }
+    return TokenMatches(config.admin_token,
+                        std::string_view(first->second.data(), first->second.size()));
+  }
+
+  // Authentication, admission control, then the body. Only authenticated calls answered with code
+  // OK count as admin_calls_ok.
+  template <class Response, class Body>
+  grpc::Status Admin(const grpc::ServerContext* context, Response* response, Body body) {
+    if (!AdminAllowed(context)) {
+      counters.admin_denied.fetch_add(1, std::memory_order_relaxed);
+      return {grpc::StatusCode::PERMISSION_DENIED, "admin access denied"};
+    }
+    Admission admission(admin_in_flight, kMaxConcurrentAdminRequests);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent admin requests"};
+    }
+    if (config.admin_test_gate) {
+      config.admin_test_gate();
+    }
+    grpc::Status status = body();
+    if (status.ok() && response->code() == v1::OK) {
+      counters.admin_ok.fetch_add(1, std::memory_order_relaxed);
+    }
+    return status;
+  }
+
+  template <class Response>
+  bool NotLeader(Response* response) {
+    if (node->GetRole() == Role::kLeader) {
+      return false;
+    }
+    response->set_code(v1::NOT_LEADER);
+    response->set_leader_address(LeaderAddress());
+    return true;
+  }
+
+  static void FillSlot(v1::SlotEntry* out, const SlotInfo& info) {
+    out->set_state(static_cast<v1::SlotStateCode>(info.state));
+    out->set_owner(info.owner);
+    out->set_peer(info.peer);
+    out->set_ver(info.ver);
+  }
+
+  // Proposes a slot entry and waits until this node has applied it. OK: `outcome` is what applying
+  // THIS entry (not another leader's at the same index) did.
+  v1::Code ProposeAndWait(const std::string& command, std::string& leader, SlotOutcome& outcome) {
+    auto deadline = Clock::now() + config.request_timeout;
+    auto index = node->Propose(command);
+    if (!index.has_value()) {
+      leader = LeaderAddress();
+      return v1::NOT_LEADER;
+    }
+    std::unique_lock lock(mutex);
+    bool woke = cv.wait_until(lock, deadline, [&] { return stopped || last_applied >= *index; });
+    auto found = slot_outcomes.find(*index);
+    if (found != slot_outcomes.end() && found->second.size == command.size() &&
+        found->second.id == command.substr(0, kOutcomeIdBytes)) {
+      outcome = found->second;
+      return v1::OK;
+    }
+    if (!woke) {
+      return v1::TIMEOUT;
+    }
+    return v1::UNAVAILABLE;  // replaced by another leader's entry, covered by a snapshot, or
+                             // stopping
+  }
+
+  // Linearizable read barrier on the leader (same steps as Get). OK: the applied state includes
+  // everything committed before the call.
+  v1::Code ReadBarrier(std::string& leader) {
+    auto deadline = Clock::now() + config.request_timeout;
+    while (!stopped) {
+      auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+      if (remaining <= std::chrono::milliseconds(0)) {
+        return v1::TIMEOUT;
+      }
+      if (node->ReadIndex(remaining).has_value()) {
+        return v1::OK;
+      }
+      if (node->GetRole() != Role::kLeader) {
+        leader = LeaderAddress();
+        return v1::NOT_LEADER;
+      }
+      auto committed = node->EntryAt(node->CommitIndex());
+      if (!committed.has_value() || committed->term != node->Term()) {
+        uint64_t term = node->Term();
+        if (init_term.load() != term && noop_term.exchange(term) != term) {
+          node->Propose("");
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return v1::UNAVAILABLE;
+  }
+
+  grpc::Status SlotAdmin(grpc::ServerContext* context, const v1::SlotAdminRequest* request,
+                         v1::SlotAdminResponse* response) override {
+    return Admin(context, response, [&] { return SlotAdminBody(request, response); });
+  }
+
+  grpc::Status ScanSlot(grpc::ServerContext* context, const v1::ScanSlotRequest* request,
+                        v1::ScanSlotResponse* response) override {
+    return Admin(context, response, [&] { return ScanSlotBody(request, response); });
+  }
+
+  grpc::Status SlotChecksum(grpc::ServerContext* context, const v1::SlotChecksumRequest* request,
+                            v1::SlotChecksumResponse* response) override {
+    return Admin(context, response, [&] { return SlotChecksumBody(request, response); });
+  }
+
+  grpc::Status ImportBatch(grpc::ServerContext* context, const v1::ImportBatchRequest* request,
+                           v1::ImportBatchResponse* response) override {
+    return Admin(context, response, [&] { return ImportBatchBody(request, response); });
+  }
+
+  grpc::Status SlotAdminBody(const v1::SlotAdminRequest* request, v1::SlotAdminResponse* response) {
+    bool uses_peer = request->kind() == v1::SLOT_CMD_EXPORT_BEGIN ||
+                     request->kind() == v1::SLOT_CMD_HANDOFF ||
+                     request->kind() == v1::SLOT_CMD_IMPORT_BEGIN;
+    if (request->kind() < v1::SLOT_CMD_EXPORT_BEGIN || request->kind() > v1::SLOT_CMD_PURGE ||
+        request->slot() >= kSlots || request->ver() == 0 ||
+        (uses_peer &&
+         (request->peer() >= SlotTable::kMaxShards || request->peer() == config.shard_id)) ||
+        (!uses_peer && request->peer() != 0)) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    if (NotLeader(response)) {
+      return grpc::Status::OK;
+    }
+    SlotCommand cmd;
+    cmd.kind = static_cast<SlotCommand::Kind>(request->kind());
+    cmd.slot = request->slot();
+    cmd.peer = request->peer();
+    cmd.ver = request->ver();
+    std::string leader;
+    SlotOutcome outcome;
+    response->set_code(ProposeAndWait(kvstore::Encode(cmd), leader, outcome));
+    response->set_leader_address(leader);
+    if (response->code() == v1::OK) {
+      response->set_applied(outcome.applied);
+      FillSlot(response->mutable_slot_state(), outcome.info);
+    }
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ScanSlotBody(const v1::ScanSlotRequest* request, v1::ScanSlotResponse* response) {
+    if (request->slot() >= kSlots || request->cursor().size() > kMaxKeyBytes ||
+        request->max_bytes() == 0 || request->max_bytes() > kMaxScanPageBytes) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    if (NotLeader(response)) {
+      return grpc::Status::OK;
+    }
+    std::string leader;
+    v1::Code barrier = ReadBarrier(leader);
+    response->set_code(barrier);
+    response->set_leader_address(leader);
+    if (barrier != v1::OK) {
+      return grpc::Status::OK;
+    }
+    // The table and the store are read at the same applied state.
+    std::lock_guard lock(mutex);
+    SlotInfo info = table.Info(request->slot());
+    FillSlot(response->mutable_slot_state(), info);
+    if (info.state != SlotState::kExporting && info.state != SlotState::kHandedOff) {
+      response->set_code(v1::BAD_SLOT_STATE);
+      return grpc::Status::OK;
+    }
+    SlotPage page = store.ScanSlot(request->slot(), request->cursor(), request->max_bytes());
+    for (auto& [key, value] : page.entries) {
+      v1::KeyValue* entry = response->add_entries();
+      entry->set_key(std::move(key));
+      entry->set_value(std::move(value));
+    }
+    response->set_done(page.done);
+    response->set_next_cursor(std::move(page.next_cursor));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status SlotChecksumBody(const v1::SlotChecksumRequest* request,
+                                v1::SlotChecksumResponse* response) {
+    if (request->slot() >= kSlots) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    if (NotLeader(response)) {
+      return grpc::Status::OK;
+    }
+    std::string leader;
+    v1::Code barrier = ReadBarrier(leader);
+    response->set_code(barrier);
+    response->set_leader_address(leader);
+    if (barrier != v1::OK) {
+      return grpc::Status::OK;
+    }
+    // Like PURGE this walks one slot while holding the mutex, which keeps table and store in step.
+    std::lock_guard lock(mutex);
+    SlotInfo info = table.Info(request->slot());
+    FillSlot(response->mutable_slot_state(), info);
+    if (info.state != SlotState::kExporting && info.state != SlotState::kHandedOff &&
+        info.state != SlotState::kImporting) {
+      response->set_code(v1::BAD_SLOT_STATE);
+      return grpc::Status::OK;
+    }
+    SlotDigest digest = store.SlotChecksum(request->slot());
+    response->set_count(digest.count);
+    response->set_crc(digest.crc);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status ImportBatchBody(const v1::ImportBatchRequest* request,
+                               v1::ImportBatchResponse* response) {
+    bool entries_ok = request->entries_size() > 0 &&
+                      static_cast<std::size_t>(request->entries_size()) <= kMaxImportBatchEntries;
+    for (const v1::KeyValue& entry : request->entries()) {
+      entries_ok = entries_ok && ImportEntryOk(entry.key(), entry.value(), request->slot());
+    }
+    if (request->slot() >= kSlots || request->ver() == 0 || !entries_ok ||
+        ImportDataBytes(request->entries()) > kMaxCommandBytes) {
+      response->set_code(v1::INVALID_ARGUMENT);
+      return grpc::Status::OK;
+    }
+    if (NotLeader(response)) {
+      return grpc::Status::OK;
+    }
+    {
+      // Not authoritative (apply decides), but keeps a stale or misdirected batch out of the log.
+      std::lock_guard lock(mutex);
+      SlotInfo info = table.Info(request->slot());
+      if (info.state != SlotState::kImporting || info.ver + 1 != request->ver()) {
+        FillSlot(response->mutable_slot_state(), info);
+        response->set_code(v1::BAD_SLOT_STATE);
+        return grpc::Status::OK;
+      }
+    }
+    std::string leader;
+    SlotOutcome outcome;
+    response->set_code(ProposeAndWait(
+        EncodeImportData(request->slot(), request->ver(), static_cast<uint64_t>(config.id),
+                         next_seq++, request->entries()),
+        leader, outcome));
+    response->set_leader_address(leader);
+    if (response->code() == v1::OK) {
+      response->set_applied(outcome.applied);
+      FillSlot(response->mutable_slot_state(), outcome.info);
+    }
+    return grpc::Status::OK;
+  }
+
   void FillMetrics(v1::Metrics* out) {
     constexpr auto kRelaxed = std::memory_order_relaxed;
     out->set_puts_ok(counters.puts_ok.load(kRelaxed));
@@ -669,6 +1076,8 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     out->set_client_invalid(counters.invalid.load(kRelaxed));
     out->set_client_wrong_shard(counters.wrong_shard.load(kRelaxed));
     out->set_client_migrating(counters.migrating.load(kRelaxed));
+    out->set_admin_calls_ok(counters.admin_ok.load(kRelaxed));
+    out->set_admin_calls_denied(counters.admin_denied.load(kRelaxed));
     RaftMetrics raft = node->Metrics();
     out->set_elections_started(raft.elections_started);
     out->set_elections_won(raft.elections_won);
@@ -783,17 +1192,19 @@ void KvServer::Start() {
                     }});
 
   grpc::ServerBuilder builder;
-  // No TLS/auth yet: plaintext listener.
+  // No TLS yet: plaintext listener, so the admin token travels in clear.
   builder.AddListeningPort(impl.config.listen_address, grpc::InsecureServerCredentials(),
                            &impl.port);
   grpc::ResourceQuota quota;
-  quota.SetMaxThreads(64);  // client calls are capped at kMaxConcurrentClientRequests (32), leaving
-                            // >= 32 for Raft/Status
+  quota.SetMaxThreads(
+      64);  // client calls are capped at kMaxConcurrentClientRequests (32) and admin
+            // calls at kMaxConcurrentAdminRequests (8), leaving >= 24 for Raft/Status
   builder.SetResourceQuota(quota);
   builder.AddChannelArgument(GRPC_ARG_MAX_CONNECTION_IDLE_MS, 5 * 60 * 1000);
   builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, 100);
   builder.RegisterService(static_cast<v1::RaftService::Service*>(&impl));
   builder.RegisterService(static_cast<v1::KvService::Service*>(&impl));
+  builder.RegisterService(static_cast<v1::AdminService::Service*>(&impl));
   impl.server = builder.BuildAndStart();
   if (!impl.server || impl.port == 0) {
     throw std::runtime_error("cannot listen on " + impl.config.listen_address);

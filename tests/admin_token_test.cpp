@@ -1,12 +1,12 @@
+#include "kvstore/admin_token.h"
+
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <unistd.h>
-
-#include "kvstore/admin_token.h"
 
 namespace fs = std::filesystem;
 using kvstore::LoadAdminToken;
@@ -23,8 +23,8 @@ class AdminTokenFileTest : public ::testing::Test {
     fs::create_directories(dir_);
   }
   void TearDown() override { fs::remove_all(dir_); }
-  fs::path Write(const std::string& content, fs::perms perms = fs::perms::owner_read |
-                                                                  fs::perms::owner_write) {
+  fs::path Write(const std::string& content,
+                 fs::perms perms = fs::perms::owner_read | fs::perms::owner_write) {
     fs::path path = dir_ / "token";
     {
       std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -64,8 +64,10 @@ TEST_F(AdminTokenFileTest, RejectsBadFilesWithAnErrorThatNeverContainsTheToken) 
       {"control", Write("a\x7f")},
       {"high bit", Write("a\xff")},
       {"nul", Write(std::string("a\0b", 3))},
-      {"world readable", Write("secret-in-a-bad-file", fs::perms::owner_read | fs::perms::others_read)},
-      {"world executable", Write("secret-in-a-bad-file", fs::perms::owner_read | fs::perms::others_exec)},
+      {"world readable",
+       Write("secret-in-a-bad-file", fs::perms::owner_read | fs::perms::others_read)},
+      {"world executable",
+       Write("secret-in-a-bad-file", fs::perms::owner_read | fs::perms::others_exec)},
       {"directory", dir_},
   };
   for (const Case& test : bad) {

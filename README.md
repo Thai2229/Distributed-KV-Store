@@ -44,7 +44,7 @@ Requires Python 3.10 or newer (CI runs 3.12). Run `python -m pytest python/tests
 
 ## Metrics
 
-Every node reports counters, gauges and latency histograms in its Status reply. Counters are the Put, Get and Delete requests that succeeded (`puts_ok`, `gets_ok`, `deletes_ok`) and the ones that failed, split by reason (`client_unavailable`, `client_timeouts`, `client_not_leader`, `client_invalid`, `client_wrong_shard`, `client_migrating`), plus Raft events (`elections_started`, `elections_won`, `pre_votes_started`, `snapshots_taken`, `snapshots_failed`, `snapshots_installed`, `entries_applied`). Gauges are `last_applied`, `snapshot_index`, `log_entries`, `store_keys` and `store_bytes`. Each request is counted once. Each operation also has a latency histogram in microseconds with buckets up to 1000, 5000, 20000, 100000, 500000 and above, plus a sum and a count. The histograms cover every request that reaches a handler, whatever its outcome, and the bucket counts are not cumulative.
+Every node reports counters, gauges and latency histograms in its Status reply. Counters are the Put, Get and Delete requests that succeeded (`puts_ok`, `gets_ok`, `deletes_ok`) and the ones that failed, split by reason (`client_unavailable`, `client_timeouts`, `client_not_leader`, `client_invalid`, `client_wrong_shard`, `client_migrating`), the admin calls (`admin_calls_ok`, `admin_calls_denied`), plus Raft events (`elections_started`, `elections_won`, `pre_votes_started`, `snapshots_taken`, `snapshots_failed`, `snapshots_installed`, `entries_applied`). Gauges are `last_applied`, `snapshot_index`, `log_entries`, `store_keys` and `store_bytes`. Each request is counted once. Each operation also has a latency histogram in microseconds with buckets up to 1000, 5000, 20000, 100000, 500000 and above, plus a sum and a count. The histograms cover every request that reaches a handler, whatever its outcome, and the bucket counts are not cumulative.
 
 ```
 $ kvctl --endpoints kv1:50051 metrics
@@ -75,6 +75,8 @@ kvctl --shards "$S" put greeting hello
 kvctl --shards "$S" get greeting
 kvctl --shards "$S" status
 ```
+
+`--admin-token-file PATH` turns on the admin RPCs that move slots between shards (no CLI uses them yet). The file holds one token (1 to 256 printable characters, no spaces, trailing newline ignored) and must not be accessible by others, or `kvserver` exits 2. Without the flag every admin RPC is refused. The token travels in clear because there is no TLS, so use it on a trusted network only.
 
 `docker-compose.sharded.yml` runs the same layout (services `kv-s0-1` to `kv-s0-3` and `kv-s1-1` to `kv-s1-3`, node ids 1 to 3 inside each shard). Start it with `docker compose -f docker-compose.sharded.yml up --build`. Host ports are 50051 to 50053 for shard 0 and 50061 to 50063 for shard 1, so it cannot run next to `docker-compose.yml`. From the host, use the `S` value above. Inside the network, use `--shards "0=kv-s0-1:50051,kv-s0-2:50051,kv-s0-3:50051;1=kv-s1-1:50051,kv-s1-2:50051,kv-s1-3:50051"`. The file is only checked with `docker compose config` in CI; it was not started in a container here.
 

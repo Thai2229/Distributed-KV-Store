@@ -94,8 +94,19 @@ struct ServerConfig {
 //    is decided by the seed assignment at ver 1. Every member of one Raft group must use the same
 //    shard_id and initial_slots (not detected); restoring a snapshot written by another shard_id
 //    refuses to start. Raft entries from peers are trusted. GetSlotMap reads one replica's table
-//    without ReadIndex. Nothing but the SlotCommand log entries changes the table: there is no
-//    admin RPC yet.
+//    without ReadIndex. Nothing but log entries changes the table (SlotCommand, applied in order).
+//  - Admin (AdminService, same port): SlotAdmin proposes one SlotCommand and answers once this node
+//    applied it (leader only, NOT_LEADER otherwise); ScanSlot and SlotChecksum are leader reads
+//    after ReadIndex, allowed while the slot is EXPORTING or HANDED_OFF (checksum also while
+//    IMPORTING); ImportBatch proposes an IMPORT_DATA entry (slot, ver, key/value pairs, at most
+//    1024 pairs and kMaxCommandBytes) that applies only while the slot is IMPORTING at that ver,
+//    and is otherwise ignored on every replica. An applied IMPORT_ABORT deletes the slot's keys.
+//    Every call needs the token from ServerConfig::admin_token in gRPC metadata `x-admin-token`;
+//    with no token configured all are refused (PERMISSION_DENIED). The listener has no TLS, so the
+//    token and the data pages travel in clear: use a trusted network. At most
+//    kMaxConcurrentAdminRequests admin calls run at once (UNAVAILABLE beyond). One shard cannot see
+//    another's table: only the coordinator can make sure IMPORT_COMMIT follows the source's
+//    HANDOFF.
 class KvServer {
  public:
   explicit KvServer(ServerConfig config);

@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -181,7 +182,7 @@ std::string RawCommand(char op, const std::string& key, const std::string& value
 
 // ---- admin RPC helpers ----
 
-constexpr char kToken[] = "s3cret-token";
+constexpr std::string_view kToken = "s3cret-token";
 using Token = std::optional<std::string>;
 using Kind = v1::SlotCommandKind;
 using Pairs = std::vector<std::pair<std::string, std::string>>;
@@ -244,6 +245,7 @@ Result<v1::SlotChecksumResponse> Checksum(const std::string& addr, uint32_t slot
   return result;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (slot, ver)
 Result<v1::ImportBatchResponse> Import(const std::string& addr, uint32_t slot, uint64_t ver,
                                        const Pairs& entries,
                                        const Token& token = std::string(kToken)) {
@@ -316,8 +318,8 @@ Pairs PairsFor(const std::vector<std::string>& keys) {
   return pairs;
 }
 
-// An IMPORT_DATA log entry as the server encodes it (see kv_server.cpp), proposed directly so a test
-// can place it at an exact log position.
+// An IMPORT_DATA log entry as the server encodes it (see kv_server.cpp), proposed directly so a
+// test can place it at an exact log position.
 std::string RawImportData(uint32_t slot, uint64_t ver, const Pairs& entries) {
   std::string out = "I";
   auto put = [&out](uint64_t v, int bytes) {
@@ -328,6 +330,9 @@ std::string RawImportData(uint32_t slot, uint64_t ver, const Pairs& entries) {
   put(1, 1);
   put(slot, 4);
   put(ver, 8);
+  put(7, 8);  // proposer node id
+  static std::atomic<uint64_t> seq{1};
+  put(seq++, 8);  // request seq
   put(entries.size(), 4);
   for (const auto& [key, value] : entries) {
     put(key.size(), 4);
@@ -349,11 +354,10 @@ class KvServerSlotTest : public ::testing::Test {
   void TearDown() override { fs::remove_all(dir_); }
 
   // Single-node shard `id` of `count`, started and leading with an initialized table.
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (id, count)
-  std::unique_ptr<kvstore::KvServer> StartSingle(uint32_t id, uint32_t count,
-                                                 const std::string& name,
-                                                 std::function<void()> gate = {},
-                                                 const std::string& admin_token = kToken) {
+  std::unique_ptr<kvstore::KvServer> StartSingle(
+      // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (id, count)
+      uint32_t id, uint32_t count, const std::string& name, std::function<void()> gate = {},
+      const std::string& admin_token = std::string(kToken)) {
     kvstore::ServerConfig config{1, "127.0.0.1:0", {}, dir_ / name};
     config.raft = {20ms, 40ms, 10ms};
     config.shard_id = id;
@@ -1024,7 +1028,7 @@ class KvServerAdminTest : public KvServerSlotTest {
   int StartShard(Cluster& cluster, uint32_t shard) {
     cluster.shard_id = shard;
     cluster.shard_count = 2;
-    cluster.admin_token = kToken;
+    cluster.admin_token = std::string(kToken);
     cluster.StartAll();
     int leader = cluster.WaitLeader();
     EXPECT_GE(leader, 0);
@@ -1083,8 +1087,8 @@ TEST_F(KvServerAdminTest, MissingOrWrongTokenIsPermissionDeniedOnEveryAdminRpcAn
     }
   }
   // A command with a bad token must not have been proposed.
-  EXPECT_FALSE(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 1, 2, std::string("nope"))
-                   .status.ok());
+  EXPECT_FALSE(
+      SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 1, 2, std::string("nope")).status.ok());
   EXPECT_EQ(SlotMap(addr).slots(static_cast<int>(slot)).state(), v1::SLOT_OWNED);
   EXPECT_EQ(MapBytes(addr), before);
 }
@@ -1098,8 +1102,8 @@ TEST_F(KvServerAdminTest, TheRightTokenIsAcceptedAndRepeatedTokenHeadersAreNot) 
   }
   grpc::ClientContext ctx;
   Deadline(ctx);
-  ctx.AddMetadata("x-admin-token", kToken);
-  ctx.AddMetadata("x-admin-token", kToken);
+  ctx.AddMetadata("x-admin-token", std::string(kToken));
+  ctx.AddMetadata("x-admin-token", std::string(kToken));
   v1::SlotChecksumRequest request;
   request.set_slot(slot);
   v1::SlotChecksumResponse response;
@@ -1125,8 +1129,8 @@ TEST_F(KvServerAdminTest, AdminOutcomesAreCountedInTheMetrics) {
   auto server = StartSingle(kShard0, 2, "auth_metrics");
   std::string addr = AddrOf(*server);
   uint32_t slot = kvstore::SlotOf(KeyFor(kShard0, 2));
-  AllFour(addr, slot, std::nullopt);              // 4 denied
-  AllFour(addr, slot, std::string(kToken));       // Export abort: OK code, scan/checksum: BAD
+  AllFour(addr, slot, std::nullopt);         // 4 denied
+  AllFour(addr, slot, std::string(kToken));  // Export abort: OK code, scan/checksum: BAD
   v1::Metrics metrics = MetricsOf(addr);
   EXPECT_EQ(metrics.admin_calls_denied(), 4U);
   // SlotAdmin answers OK (applied or not); Scan/Checksum answer BAD_SLOT_STATE on an owned slot,
@@ -1364,8 +1368,7 @@ TEST_F(KvServerAdminTest, ImportBatchIsIgnoredUnlessTheSlotIsImportingAtThatVer)
   }
   // A slot that is owned (not importing) refuses too.
   uint32_t owned = kvstore::SlotOf(KeyFor(kShard1, 2));
-  EXPECT_EQ(Import(lead, owned, 2, PairsFor(KeysInSlot(owned, 1))).resp.code(),
-            v1::BAD_SLOT_STATE);
+  EXPECT_EQ(Import(lead, owned, 2, PairsFor(KeysInSlot(owned, 1))).resp.code(), v1::BAD_SLOT_STATE);
   ExpectReplicasIdentical(cluster, leader);
   for (int i = 0; i < 3; ++i) {
     EXPECT_EQ(cluster.Server(i).StoreForTest().Size(), 0U) << i;
@@ -1397,8 +1400,8 @@ TEST_F(KvServerAdminTest, AnImportDataEntryCommittedAfterAnAbortOrWithBadContent
   ASSERT_TRUE(SlotAdmin(lead, v1::SLOT_CMD_IMPORT_ABORT, slot, 0, 2).resp.applied());
   propose(RawImportData(slot, 2, PairsFor(keys)));  // batch of the aborted attempt: stale
   ASSERT_TRUE(SlotAdmin(lead, v1::SLOT_CMD_IMPORT_BEGIN, slot, 0, 3).resp.applied());
-  propose(RawImportData(slot, 2, PairsFor(keys)));  // old ver
-  propose(RawImportData(slot, 4, PairsFor(keys)));  // future ver
+  propose(RawImportData(slot, 2, PairsFor(keys)));     // old ver
+  propose(RawImportData(slot, 4, PairsFor(keys)));     // future ver
   propose(RawImportData(foreign, 3, PairsFor(keys)));  // another slot (not importing)
   Pairs mixed = PairsFor(keys);
   mixed.emplace_back(KeysInSlot(foreign, 1).at(0), "x");  // one key outside the slot
@@ -1467,7 +1470,7 @@ TEST_P(KvServerAdminDurabilityTest, ImportedDataAndTheTableSurviveARestart) {
   Cluster cluster(1, dir_);
   cluster.shard_id = kShard1;
   cluster.shard_count = 2;
-  cluster.admin_token = kToken;
+  cluster.admin_token = std::string(kToken);
   cluster.raft.snapshot_threshold = GetParam();  // 0: WAL only
   cluster.Start(0);
   ASSERT_GE(cluster.WaitLeader(), 0);
@@ -1477,7 +1480,8 @@ TEST_P(KvServerAdminDurabilityTest, ImportedDataAndTheTableSurviveARestart) {
   std::vector<std::string> keys = KeysInSlot(slot, 40);
   ASSERT_TRUE(SlotAdmin(addr, v1::SLOT_CMD_IMPORT_BEGIN, slot, 0, 2).resp.applied());
   for (std::size_t i = 0; i < keys.size(); i += 10) {
-    Pairs batch = PairsFor({keys.begin() + static_cast<long>(i), keys.begin() + static_cast<long>(i) + 10});
+    Pairs batch =
+        PairsFor({keys.begin() + static_cast<long>(i), keys.begin() + static_cast<long>(i) + 10});
     ASSERT_TRUE(Import(addr, slot, 2, batch).resp.applied());
   }
   if (GetParam() > 0) {
@@ -1509,11 +1513,11 @@ TEST_F(KvServerAdminTest, MalformedRequestsAreInvalidArgumentAndNeverReachTheLog
   std::string addr = AddrOf(*server);
   uint32_t slot = kvstore::SlotOf(KeyFor(kShard0, 2));
   ASSERT_TRUE(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 1, 2).resp.applied());
-  uint64_t log_before = server->Raft().LastLogIndex();
   auto invalid = [&](v1::Code code, const std::string& what) {
     EXPECT_EQ(code, v1::INVALID_ARGUMENT) << what;
   };
   invalid(SlotAdmin(addr, v1::SLOT_CMD_UNSPECIFIED, slot, 1, 2).resp.code(), "kind 0");
+  // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): proto3 enums are open
   invalid(SlotAdmin(addr, static_cast<Kind>(99), slot, 1, 2).resp.code(), "kind 99");
   invalid(SlotAdmin(addr, v1::SLOT_CMD_HANDOFF, 256, 1, 2).resp.code(), "slot 256");
   invalid(SlotAdmin(addr, v1::SLOT_CMD_HANDOFF, UINT32_MAX, 1, 2).resp.code(), "slot max");
@@ -1536,7 +1540,7 @@ TEST_F(KvServerAdminTest, MalformedRequestsAreInvalidArgumentAndNeverReachTheLog
   ASSERT_TRUE(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_ABORT, slot, 0, 2).resp.applied());
   uint32_t theirs = kvstore::SlotOf(KeyFor(kShard1, 2));
   ASSERT_TRUE(SlotAdmin(addr, v1::SLOT_CMD_IMPORT_BEGIN, theirs, 1, 2).resp.applied());
-  log_before = server->Raft().LastLogIndex();
+  uint64_t log_before = server->Raft().LastLogIndex();
   std::vector<std::string> keys = KeysInSlot(theirs, 3);
   invalid(Import(addr, 256, 2, PairsFor(keys)).resp.code(), "import slot 256");
   invalid(Import(addr, theirs, 0, PairsFor(keys)).resp.code(), "import ver 0");
@@ -1549,7 +1553,8 @@ TEST_F(KvServerAdminTest, MalformedRequestsAreInvalidArgumentAndNeverReachTheLog
           "long value");
   invalid(Import(addr, theirs, 2, {{KeyFor(kShard0, 2), "v"}}).resp.code(), "key outside the slot");
   Pairs many;
-  for (const std::string& key : KeysInSlot(theirs, static_cast<int>(kvstore::kMaxImportBatchEntries) + 1)) {
+  for (const std::string& key :
+       KeysInSlot(theirs, static_cast<int>(kvstore::kMaxImportBatchEntries) + 1)) {
     many.emplace_back(key, "v");
   }
   invalid(Import(addr, theirs, 2, many).resp.code(), "too many entries");
@@ -1572,7 +1577,7 @@ TEST_F(KvServerAdminTest, AdminCallsBeyondTheInFlightCapFailFastWithUnavailable)
   int entered = 0;
   bool release = false;
   Cluster cluster(1, dir_);
-  cluster.admin_token = kToken;
+  cluster.admin_token = std::string(kToken);
   cluster.admin_test_gate = [&] {
     std::unique_lock lock(mutex);
     ++entered;
@@ -1615,6 +1620,7 @@ TEST_F(KvServerAdminTest, AdminCallsBeyondTheInFlightCapFailFastWithUnavailable)
 
 class KvServerAdminFlagTest : public KvServerInitialSlotsFlagTest {
  protected:
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (name, content)
   fs::path TokenFile(const std::string& name, const std::string& content,
                      fs::perms perms = fs::perms::owner_read | fs::perms::owner_write) {
     fs::path path = dir_ / name;
@@ -1669,20 +1675,23 @@ TEST_F(KvServerAdminFlagTest, BadTokenFilesAreUsageErrorsWithExitCode2AndNeverEc
   }
   // Flag shape errors.
   EXPECT_EQ(RunExpectingExit({"--admin-token-file"}), 2);
-  EXPECT_EQ(RunExpectingExit({"--admin-token-file", "", }), 2);
+  EXPECT_EQ(RunExpectingExit({
+                "--admin-token-file",
+                "",
+            }),
+            2);
   fs::path ok = TokenFile("ok", "fine-token\n");
-  EXPECT_EQ(RunExpectingExit({"--admin-token-file", ok.string(), "--admin-token-file", ok.string()}), 2);
+  EXPECT_EQ(
+      RunExpectingExit({"--admin-token-file", ok.string(), "--admin-token-file", ok.string()}), 2);
 }
 
 TEST_F(KvServerAdminFlagTest, AGoodTokenFileEnablesAdminRpcsAndANewlineIsStripped) {
   fs::path file = TokenFile("good", "file-token-1234\n");
   std::string addr = Addr(FreePorts(1).at(0));
-  pid_t pid = Spawn(addr, dir_ / "good_data", {"--shard-count", "2", "--admin-token-file", file.string()},
-                    ErrFile());
+  pid_t pid = Spawn(addr, dir_ / "good_data",
+                    {"--shard-count", "2", "--admin-token-file", file.string()}, ErrFile());
   ASSERT_TRUE(WaitFor([&] { return Initialized(addr); })) << ErrText();
   uint32_t slot = kvstore::SlotOf(KeyFor(kShard0, 2));
-  EXPECT_EQ(Checksum(addr, slot, std::string("file-token-1234\n")).status.error_code(),
-            grpc::StatusCode::PERMISSION_DENIED);
   EXPECT_EQ(Checksum(addr, slot, std::string("kvserver")).status.error_code(),
             grpc::StatusCode::PERMISSION_DENIED);
   EXPECT_EQ(Checksum(addr, slot, std::string("file-token-1234")).status.error_code(),

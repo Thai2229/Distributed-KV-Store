@@ -30,12 +30,24 @@ namespace {
 // <op>_latency_count.
 constexpr std::size_t kBuckets = 6;
 
-const std::vector<std::string> kMonotonic = {
-    "puts_ok",          "gets_ok",           "deletes_ok",          "client_unavailable",
-    "client_timeouts",  "client_not_leader", "client_invalid",      "client_wrong_shard",
-    "client_migrating", "admin_calls_ok",    "admin_calls_denied",  "elections_started",
-    "elections_won",    "pre_votes_started",
-    "snapshots_taken",  "snapshots_failed",  "snapshots_installed", "entries_applied"};
+const std::vector<std::string> kMonotonic = {"puts_ok",
+                                             "gets_ok",
+                                             "deletes_ok",
+                                             "client_unavailable",
+                                             "client_timeouts",
+                                             "client_not_leader",
+                                             "client_invalid",
+                                             "client_wrong_shard",
+                                             "client_migrating",
+                                             "admin_calls_ok",
+                                             "admin_calls_denied",
+                                             "elections_started",
+                                             "elections_won",
+                                             "pre_votes_started",
+                                             "snapshots_taken",
+                                             "snapshots_failed",
+                                             "snapshots_installed",
+                                             "entries_applied"};
 
 const std::vector<std::string> kGauges = {"snapshot_index", "last_applied", "log_entries",
                                           "store_keys", "store_bytes"};
@@ -85,8 +97,8 @@ TEST_F(MetricsTest, FreshSingleNodeServerReportsZeroClientCountersAndEmptyStore)
   for (const char* name :
        {"puts_ok", "gets_ok", "deletes_ok", "client_unavailable", "client_timeouts",
         "client_not_leader", "client_invalid", "client_wrong_shard", "client_migrating",
-        "admin_calls_ok", "admin_calls_denied", "snapshots_taken", "snapshots_failed", "snapshots_installed", "snapshot_index",
-        "store_keys", "store_bytes"}) {
+        "admin_calls_ok", "admin_calls_denied", "snapshots_taken", "snapshots_failed",
+        "snapshots_installed", "snapshot_index", "store_keys", "store_bytes"}) {
     EXPECT_EQ(view.Get(name), 0U) << name;
   }
   for (const auto& name : kMonotonic) {

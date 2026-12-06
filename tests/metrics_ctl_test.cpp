@@ -25,14 +25,29 @@ using namespace std::chrono_literals;
 
 namespace {
 
-const std::vector<std::string> kScalars = {
-    "puts_ok",          "gets_ok",           "deletes_ok",          "client_unavailable",
-    "client_timeouts",  "client_not_leader", "client_invalid",      "client_wrong_shard",
-    "client_migrating", "admin_calls_ok",    "admin_calls_denied",  "elections_started",
-    "elections_won",    "pre_votes_started",
-    "snapshots_taken",  "snapshots_failed",  "snapshots_installed", "entries_applied",
-    "snapshot_index",   "last_applied",      "log_entries",         "store_keys",
-    "store_bytes"};
+const std::vector<std::string> kScalars = {"puts_ok",
+                                           "gets_ok",
+                                           "deletes_ok",
+                                           "client_unavailable",
+                                           "client_timeouts",
+                                           "client_not_leader",
+                                           "client_invalid",
+                                           "client_wrong_shard",
+                                           "client_migrating",
+                                           "admin_calls_ok",
+                                           "admin_calls_denied",
+                                           "elections_started",
+                                           "elections_won",
+                                           "pre_votes_started",
+                                           "snapshots_taken",
+                                           "snapshots_failed",
+                                           "snapshots_installed",
+                                           "entries_applied",
+                                           "snapshot_index",
+                                           "last_applied",
+                                           "log_entries",
+                                           "store_keys",
+                                           "store_bytes"};
 
 const std::vector<std::string> kBounds = {"1000", "5000", "20000", "100000", "500000", "inf"};
 

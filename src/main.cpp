@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
+#include "kvstore/admin_token.h"
 #include "kvstore/kv_server.h"
 
 namespace {
@@ -17,7 +19,8 @@ int Fail(const std::string& message) {
          " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]"
          " [--shard-id N (0..63, must be < --shard-count, default 0)"
          " --shard-count N (1..64, default 1)]"
-         " [--initial-slots even|none (default even; none needs --shard-count > 1)]\n";
+         " [--initial-slots even|none (default even; none needs --shard-count > 1)]"
+         " [--admin-token-file PATH (enables admin RPCs; token sent in clear, no TLS)]\n";
   return 2;
 }
 
@@ -85,6 +88,15 @@ int main(int argc, char** argv) {
     }
     if (flag == "--initial-slots" && (value == "even" || value == "none")) {
       initial_slots = value;
+      continue;
+    }
+    if (flag == "--admin-token-file") {
+      std::string error;
+      std::optional<std::string> token = kvstore::LoadAdminToken(value, error);
+      if (!token.has_value()) {
+        return Fail("--admin-token-file: " + error);
+      }
+      config.admin_token = *token;
       continue;
     }
     if (flag == "--listen" && ValidAddress(value, 0)) {
