@@ -17,6 +17,9 @@ namespace kvstore {
 // map". A shard that is down fails only its keys.
 class ShardedClient {
  public:
+  // Most WRONG_SHARD hops one operation follows before failing.
+  static constexpr int kMaxRedirects = 8;
+
   explicit ShardedClient(
       ShardMap map, std::chrono::milliseconds rpc_timeout = std::chrono::milliseconds(1000),
       std::chrono::milliseconds retry_deadline = std::chrono::milliseconds(10000));
