@@ -82,7 +82,7 @@ kvctl --shards "$S" status
 
 `--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
 
-The Python client routes too: `python -m kvclient --shards "<spec>" put|get|delete|status` takes the same spec and exit codes as `kvctl`, and `kvclient.ShardedClient` is the library form. It uses the same hash and shard formula as the C++ client, so both agree on where a key lives.
+The Python client routes too: `python -m kvclient --shards "<spec>" put|get|delete|status` takes the same spec and exit codes as `kvctl`, and `kvclient.ShardedClient` is the library form. It uses the same hash and shard formula as the C++ client, so both agree on where a key lives. It keeps a per-slot (owner, ver) cache seeded from that static layout: a WRONG_SHARD hint (`owner_shard`, `owner_ver`) moves that one slot if its version is newer and the call is retried there (at most 8 redirects), MIGRATING is retried on the same shard with backoff, and with no usable hint the client re-reads the slot tables with `GetSlotMap` and merges them per slot by highest version.
 
 Limits:
 
