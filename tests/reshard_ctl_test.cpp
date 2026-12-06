@@ -43,6 +43,7 @@ class ReshardCtlTest : public ::testing::Test {
     std::error_code ignored;
     fs::remove_all(dir_, ignored);
   }
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (path, token)
   static void WriteToken(const std::string& path, const std::string& token, mode_t mode) {
     {
       std::ofstream out(path);
@@ -56,7 +57,7 @@ class ReshardCtlTest : public ::testing::Test {
     if (token_file.empty()) {
       args.back() = token_file_;
     }
-    args.push_back("reshard");
+    args.emplace_back("reshard");
     args.insert(args.end(), tail.begin(), tail.end());
     return RunCtl(args);
   }

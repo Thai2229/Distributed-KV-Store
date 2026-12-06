@@ -49,6 +49,7 @@ class ReshardTest : public ::testing::Test {
   }
   void SetUp() override { Init(2); }
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (shard, slot, n)
   void SeedKeys(uint32_t shard, uint32_t slot, int n) {
     int found = 0;
     for (int i = 0; found < n; ++i) {
@@ -60,7 +61,7 @@ class ReshardTest : public ::testing::Test {
     }
   }
 
-  Resharder::Result Run(Mode mode, std::vector<uint32_t> slots, uint32_t from, uint32_t to) {
+  Resharder::Result Run(Mode mode, const std::vector<uint32_t>& slots, uint32_t from, uint32_t to) {
     Resharder resharder(fake_->Map(), *fake_, config_);
     return resharder.Run(mode, slots, from, to);
   }

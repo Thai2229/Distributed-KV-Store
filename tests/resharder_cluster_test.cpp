@@ -8,8 +8,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cluster_fixture.h"
@@ -28,6 +30,7 @@ namespace {
 
 constexpr const char* kToken = "reshard-test-token-0123456789";
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (slot, n)
 std::vector<std::string> KeysInSlot(uint32_t slot, int n, const std::string& prefix) {
   std::vector<std::string> keys;
   for (int i = 0; static_cast<int>(keys.size()) < n; ++i) {
@@ -88,7 +91,11 @@ class ReshardClusterTest : public ::testing::Test {
         spec += clusters_[s]->Address(n);
       }
     }
-    return *kvstore::ShardMap::Parse(spec);
+    auto map = kvstore::ShardMap::Parse(spec);
+    if (!map.has_value()) {
+      throw std::runtime_error("bad spec " + spec);
+    }
+    return std::move(map).value();
   }
 
   kvstore::ReshardConfig Config() {
@@ -103,14 +110,14 @@ class ReshardClusterTest : public ::testing::Test {
     return config;
   }
 
-  Resharder::Result Run(Mode mode, std::vector<uint32_t> slots, uint32_t from, uint32_t to,
+  Resharder::Result Run(Mode mode, const std::vector<uint32_t>& slots, uint32_t from, uint32_t to,
                         kvstore::ReshardConfig config) {
     kvstore::GrpcAdminClient admin(kToken, 2000ms);
     Resharder resharder(Map(), admin, std::move(config));
     return resharder.Run(mode, slots, from, to);
   }
-  Resharder::Result Run(Mode mode, std::vector<uint32_t> slots, uint32_t from, uint32_t to) {
-    return Run(mode, std::move(slots), from, to, Config());
+  Resharder::Result Run(Mode mode, const std::vector<uint32_t>& slots, uint32_t from, uint32_t to) {
+    return Run(mode, slots, from, to, Config());
   }
 
   void PutAll(uint32_t shard, const std::vector<std::string>& keys, const std::string& tag) {
@@ -121,6 +128,7 @@ class ReshardClusterTest : public ::testing::Test {
     }
   }
   // Every acked key of `slot` reads back its value from `owner`, and `other` refuses it.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (slot, owner, other)
   void ExpectOwner(uint32_t slot, uint32_t owner, uint32_t other) {
     for (const auto& [key, value] : acked_) {
       if (kvstore::SlotOf(key) != slot) {

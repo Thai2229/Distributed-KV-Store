@@ -223,7 +223,11 @@ int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& tok
       have_to = true;
       continue;
     }
-    return Usage("invalid flag or value: " + flag + " " + value);
+    std::string message = "invalid flag or value: ";
+    message += flag;
+    message += " ";
+    message += value;
+    return Usage(message);
   }
   if (!have_slots || !have_from || !have_to || (resume && abort) || from == to ||
       from >= shard_map.ShardCount() || to >= shard_map.ShardCount() || token_file.empty()) {

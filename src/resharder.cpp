@@ -168,7 +168,7 @@ class Mover {
   }
 
  private:
-  enum Stage { kImportBegin, kExportBegin, kCopy };
+  enum Stage : uint8_t { kImportBegin, kExportBegin, kCopy };
 
   void Log(uint32_t slot, const std::string& text) const {
     if (config_.progress) {
@@ -333,6 +333,7 @@ class Mover {
   }
 
   // The slot as the most advanced replica of the shard reports it (one pass, no retry).
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (shard, slot)
   std::optional<v1::SlotEntry> TryRead(uint32_t shard, uint32_t slot) {
     std::optional<v1::SlotEntry> best;
     for (const std::string& endpoint : map_.Endpoints(shard)) {
@@ -376,6 +377,7 @@ class Mover {
 
   // Sends one slot command. A reply that is not OK is an error; no final reply at all leaves the
   // outcome unknown, so the replicas' tables are re-read for whatever they show.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (shard, kind, slot, peer, ver)
   Seen Admin(uint32_t shard, v1::SlotCommandKind kind, uint32_t slot, uint32_t peer, uint64_t ver) {
     v1::SlotAdminRequest request;
     request.set_kind(kind);
@@ -446,6 +448,7 @@ class Mover {
     Hook("export-begin", slot);
   }
 
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (slot, from, to, ver)
   void Copy(uint32_t slot, uint32_t from, uint32_t to, uint64_t p) {
     constexpr int kBatch = 1024;
     std::string cursor;
@@ -492,6 +495,7 @@ class Mover {
 
   // The source is frozen (or handed off), so equal count and crc mean equal content. `settled` is
   // the last settled ver of both sides.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (slot, from, to, ver)
   void Verify(uint32_t slot, uint32_t from, uint32_t to, uint64_t settled) {
     v1::SlotChecksumRequest request;
     request.set_slot(slot);
