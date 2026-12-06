@@ -63,6 +63,8 @@ kvctl --shards "$S" status
 
 `--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
 
+The Python client routes too: `python -m kvclient --shards "<spec>" put|get|delete|status` takes the same spec and exit codes as `kvctl`, and `kvclient.ShardedClient` is the library form. It uses the same hash and shard formula as the C++ client, so both agree on where a key lives.
+
 Limits:
 
 - The map is static. There is no resharding or rebalancing, and changing the shard count means a new cluster.
@@ -70,7 +72,6 @@ Limits:
 - Every node of one shard must use the same shard id. Check it with `kvctl status`.
 - The shard flags are not persisted, so pass them on every start.
 - There is no TLS or authentication.
-- The Python client does not route by shard yet. It only reports WRONG_SHARD as an error.
 
 ## Benchmark and chaos test
 
