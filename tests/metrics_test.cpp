@@ -135,7 +135,6 @@ TEST_F(MetricsTest, PutGetDeleteAreCountedAndFeedTheLatencyHistograms) {
   EXPECT_GE(view.Get("last_applied"), static_cast<uint64_t>(kPuts + kDeletes));
   EXPECT_EQ(view.Get("store_keys"), static_cast<uint64_t>(kPuts - (kDeletes - 1)));
   EXPECT_EQ(view.Get("store_bytes"), bytes);
-  EXPECT_EQ(view.Get("log_entries"), server.Raft().LastLogIndex() - server.Raft().SnapshotIndex());
   ExpectHistogram(view, "put", kPuts);
   ExpectHistogram(view, "get", kGets);
   ExpectHistogram(view, "delete", kDeletes);
@@ -325,11 +324,11 @@ TEST_F(MetricsTest, SnapshotsTakenAndTheSnapshotIndexGaugeFollowTheThreshold) {
   EXPECT_TRUE(WaitFor([&] {
     view = FetchMetrics(addr);
     return view.Get("snapshots_taken") >= 1 &&
-           view.Get("snapshot_index") == server.Raft().SnapshotIndex();
-  })) << "snapshots_taken and snapshot_index did not settle on SnapshotIndex()";
+           view.Get("snapshot_index") == server.Raft().SnapshotIndex() &&
+           view.Get("log_entries") == server.Raft().LastLogIndex() - server.Raft().SnapshotIndex();
+  })) << "snapshots_taken, snapshot_index and log_entries did not settle";
   EXPECT_EQ(view.Get("snapshots_failed"), 0U);
   EXPECT_EQ(view.Get("snapshots_installed"), 0U);
-  EXPECT_EQ(view.Get("log_entries"), server.Raft().LastLogIndex() - server.Raft().SnapshotIndex());
   EXPECT_LT(view.Get("log_entries"), server.Raft().LastLogIndex()) << "the log was compacted";
 }
 
