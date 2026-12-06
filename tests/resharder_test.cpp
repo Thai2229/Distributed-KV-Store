@@ -521,7 +521,7 @@ TEST_P(ReshardCrashTest, AbortBeforeTheHandoffRestoresBothShardsAndAfterItIsRefu
   SeedKeys(0, kSlot, 12);
   std::string step = GetParam();
   CrashAt(step);
-  bool past = step == "handoff" || step == "import-commit" || step == "purge";
+  bool past = step == "handoff" || step == "import-commit";
   auto result = Run(Mode::kAbort, {kSlot}, 0, 1);
   if (past) {
     EXPECT_FALSE(result.ok);
@@ -532,8 +532,13 @@ TEST_P(ReshardCrashTest, AbortBeforeTheHandoffRestoresBothShardsAndAfterItIsRefu
     return;
   }
   ASSERT_TRUE(result.ok) << result.error;
+  if (step == "purge") {
+    ExpectMoved(0, 1);  // finished already: nothing to abort
+    return;
+  }
   ExpectQuiet(0, 1);
-  // and a fresh move works afterwards
+  // and a fresh move works afterwards (after an abort that never reached the source, the target's
+  // ver is ahead and the source catches up)
   ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
   ExpectMoved(0, 1);
 }
@@ -642,6 +647,18 @@ TEST_F(ReshardTest, ATargetThatAlreadyOwnsTheSlotIsRefused) {
   auto result = Run(Mode::kMove, {kSlot}, 0, 1);
   EXPECT_FALSE(result.ok);
   EXPECT_FALSE(Sent("0 EXPORT_BEGIN"));
+}
+
+TEST_F(ReshardTest, ResumeAfterTheHandoffRefusesToCommitIfTheCopyNoLongerMatches) {
+  SeedKeys(0, kSlot, 10);
+  CrashAt("handoff");
+  fake_->At(1).data[kSlot].begin()->second = "corrupted";
+  auto result = Run(Mode::kResume, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "checksum")) << result.error;
+  EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kHandedOff);
 }
 
 // ---- three shards ----

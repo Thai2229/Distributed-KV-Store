@@ -2,12 +2,15 @@
 #include <chrono>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "kvstore/admin_token.h"
 #include "kvstore/bench.h"
 #include "kvstore/kv_client.h"
 #include "kvstore/kv_server.h"
+#include "kvstore/resharder.h"
 #include "kvstore/shard_map.h"
 #include "kvstore/sharded_client.h"
 
@@ -16,7 +19,10 @@ namespace {
 constexpr const char* kUsage =
     "usage: kvctl (--endpoints host:port,... | --shards \"0=h:p,h:p;1=h:p,h:p\") [--timeout-ms N] "
     "put KEY VALUE | get KEY | delete KEY | status | metrics |\n"
-    "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n";
+    "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n"
+    "       kvctl --shards SPEC --admin-token-file PATH [--timeout-ms N] reshard --slots "
+    "A[-B][,..] "
+    "--from S --to T [--resume | --abort]\n";
 
 int Usage(const std::string& message) {
   std::cerr << "kvctl: " << message << "\n" << kUsage;
@@ -149,6 +155,107 @@ int PrintMetrics(const std::string& endpoint, const kvstore::KvClient::StatusInf
   return 0;
 }
 
+// "5", "5-9" or a comma separated list of those; every slot 0..255, none twice.
+bool ParseSlots(const std::string& text, std::vector<uint32_t>& out) {
+  std::vector<std::string> parts;
+  if (!SplitEndpoints(text, parts)) {
+    return false;
+  }
+  std::set<uint32_t> seen;
+  for (const auto& part : parts) {
+    uint32_t first = 0;
+    uint32_t last = 0;
+    auto dash = part.find('-');
+    bool ok = false;
+    if (dash == std::string::npos) {
+      ok = Parse<uint32_t>(part, 0, kvstore::kSlots - 1, first);
+      last = first;
+    } else {
+      ok = Parse<uint32_t>(part.substr(0, dash), 0, kvstore::kSlots - 1, first) &&
+           Parse<uint32_t>(part.substr(dash + 1), first, kvstore::kSlots - 1, last);
+    }
+    if (!ok) {
+      return false;
+    }
+    for (uint32_t slot = first; slot <= last; ++slot) {
+      if (!seen.insert(slot).second) {
+        return false;
+      }
+      out.push_back(slot);
+    }
+  }
+  return true;
+}
+
+int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& token_file,
+                      const std::vector<std::string>& args, std::chrono::milliseconds timeout) {
+  std::vector<uint32_t> slots;
+  uint32_t from = 0;
+  uint32_t to = 0;
+  bool have_slots = false;
+  bool have_from = false;
+  bool have_to = false;
+  bool resume = false;
+  bool abort = false;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string& flag = args[i];
+    if (flag == "--resume" && !resume) {
+      resume = true;
+      continue;
+    }
+    if (flag == "--abort" && !abort) {
+      abort = true;
+      continue;
+    }
+    if (i + 1 >= args.size()) {
+      return Usage("invalid or missing value for " + flag);
+    }
+    const std::string& value = args[++i];
+    if (flag == "--slots" && !have_slots && ParseSlots(value, slots)) {
+      have_slots = true;
+      continue;
+    }
+    if (flag == "--from" && !have_from && Parse<uint32_t>(value, 0, 63, from)) {
+      have_from = true;
+      continue;
+    }
+    if (flag == "--to" && !have_to && Parse<uint32_t>(value, 0, 63, to)) {
+      have_to = true;
+      continue;
+    }
+    return Usage("invalid flag or value: " + flag + " " + value);
+  }
+  if (!have_slots || !have_from || !have_to || (resume && abort) || from == to ||
+      from >= shard_map.ShardCount() || to >= shard_map.ShardCount() || token_file.empty()) {
+    return Usage(
+        "reshard needs --admin-token-file, --slots (0..255), --from and --to (two different "
+        "shards of --shards) and at most one of --resume or --abort");
+  }
+  std::string error;
+  auto token = kvstore::LoadAdminToken(token_file, error);
+  if (!token.has_value()) {
+    std::cerr << "kvctl: --admin-token-file: " << error << "\n";
+    return 2;
+  }
+  kvstore::GrpcAdminClient admin(*token, timeout * 5);  // a command waits for its Raft apply
+  kvstore::ReshardConfig config;
+  config.progress = [](const std::string& line) { std::cout << line << "\n" << std::flush; };
+  kvstore::Resharder resharder(shard_map, admin, config);
+  auto mode = kvstore::Resharder::Mode::kMove;
+  if (resume) {
+    mode = kvstore::Resharder::Mode::kResume;
+  }
+  if (abort) {
+    mode = kvstore::Resharder::Mode::kAbort;
+  }
+  auto result = resharder.Run(mode, slots, from, to);
+  if (!result.ok) {
+    std::cerr << "kvctl: reshard: " << result.error << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 int NoEndpointReachable() {
   std::cerr << "kvctl: no endpoint reachable\n";
   return 1;
@@ -160,6 +267,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   std::vector<std::string> endpoints;
   std::optional<kvstore::ShardMap> shard_map;
+  std::string admin_token_file;
   int timeout_ms = 1000;
   bool timeout_set = false;
   std::size_t i = 0;
@@ -187,6 +295,10 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    if (args[i] == "--admin-token-file" && admin_token_file.empty() && !args[i + 1].empty()) {
+      admin_token_file = args[i + 1];
+      continue;
+    }
     if (args[i] == "--timeout-ms" && !timeout_set &&
         Parse<int>(args[i + 1], 1, 600000, timeout_ms)) {
       timeout_set = true;
@@ -205,11 +317,20 @@ int main(int argc, char** argv) {
   bool shape_ok = (command == "put" && rest.size() == 2) ||
                   ((command == "get" || command == "delete") && rest.size() == 1) ||
                   ((command == "status" || command == "metrics") && rest.empty()) ||
-                  command == "bench";
+                  command == "bench" || command == "reshard";
   if (!shape_ok) {
     return Usage("bad command or arguments: " + command);
   }
+  if (!admin_token_file.empty() && command != "reshard") {
+    return Usage("--admin-token-file is only for reshard");
+  }
   std::chrono::milliseconds timeout(timeout_ms);
+  if (command == "reshard") {
+    if (!shard_map.has_value()) {
+      return Usage("reshard needs --shards (not --endpoints)");
+    }
+    return RunReshardCommand(*shard_map, admin_token_file, rest, timeout);
+  }
   if (shard_map.has_value()) {
     kvstore::ShardedClient client(*shard_map, timeout, timeout * 5);
     if (command == "bench") {

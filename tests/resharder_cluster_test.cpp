@@ -151,6 +151,8 @@ TEST_F(ReshardClusterTest, WritesAcknowledgedWhileASlotMovesAreNeverLost) {
 
   std::atomic<bool> stop{false};
   std::map<std::string, std::string> writer_acked;
+  std::atomic<bool> moving{false};
+  std::atomic<int> acked_during_move{0};
   int migrating_or_moved = 0;
   std::thread writer([&] {
     uint32_t shard = 0;
@@ -160,6 +162,9 @@ TEST_F(ReshardClusterTest, WritesAcknowledgedWhileASlotMovesAreNeverLost) {
         auto result = clients_[shard]->Put(keys[i], value);
         if (result.ok) {
           writer_acked[keys[i]] = value;
+          if (moving.load()) {
+            ++acked_during_move;
+          }
           break;
         }
         ++migrating_or_moved;
@@ -174,12 +179,15 @@ TEST_F(ReshardClusterTest, WritesAcknowledgedWhileASlotMovesAreNeverLost) {
   std::this_thread::sleep_for(100ms);
   auto config = Config();
   config.page_bytes = 2048;
+  moving = true;
   auto result = Run(Mode::kMove, {kSlot}, 0, 1, config);
+  moving = false;
   std::this_thread::sleep_for(300ms);
   stop = true;
   writer.join();
   ASSERT_TRUE(result.ok) << result.error;
   EXPECT_GT(writer_acked.size(), 10U);
+  EXPECT_GT(acked_during_move.load(), 0) << "no write overlapped the move";
   for (const auto& [key, value] : writer_acked) {
     acked_[key] = value;
   }
