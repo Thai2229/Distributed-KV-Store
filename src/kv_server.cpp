@@ -431,4 +431,10 @@ int KvServer::Port() const { return impl_->port; }
 
 RaftNode& KvServer::Raft() { return *impl_->node; }
 
+std::optional<uint64_t> KvServer::ProposeSlotCommandForTest(const SlotCommand&) {
+  return std::nullopt;
+}
+
+const KvStore& KvServer::StoreForTest() const { return impl_->store; }
+
 }  // namespace kvstore

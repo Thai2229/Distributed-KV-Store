@@ -54,3 +54,9 @@ target_link_libraries(kvserver_shard_tests PRIVATE kvstore_core GTest::gtest_mai
 target_compile_definitions(kvserver_shard_tests PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>")
 add_dependencies(kvserver_shard_tests kvserver)
 gtest_discover_tests(kvserver_shard_tests PROPERTIES TIMEOUT 120)
+
+add_executable(kvserver_slot_tests kvserver_slot_test.cpp)
+target_link_libraries(kvserver_slot_tests PRIVATE kvstore_core GTest::gtest_main)
+target_compile_definitions(kvserver_slot_tests PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>")
+add_dependencies(kvserver_slot_tests kvserver)
+gtest_discover_tests(kvserver_slot_tests PROPERTIES TIMEOUT 180)

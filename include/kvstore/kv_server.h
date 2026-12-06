@@ -7,9 +7,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "kvstore/kv_store.h"
 #include "kvstore/raft.h"
+#include "kvstore/slot_table.h"
 
 namespace kvstore {
 
@@ -19,6 +22,12 @@ inline constexpr std::size_t kMaxAppendEntries = 1024;  // entries per AppendEnt
 inline constexpr std::size_t kMaxCommandBytes = kMaxValueBytes + kMaxKeyBytes + 64;
 constexpr std::size_t kMaxConcurrentClientRequests = 32;  // Put/Delete/Get in flight
 
+// How a shard seeds its slot table (SLOT_INIT) the first time it has a leader. kEven: slot s
+// belongs to shard ShardOfSlot(s, shard_count) (the static ShardMap assignment). kNone: this shard
+// owns no slot (a new, empty shard that slots are moved to); the other shards are recorded with the
+// even assignment as owner hint. kNone needs shard_count > 1.
+enum class InitialSlots : uint8_t { kEven, kNone };
+
 struct ServerConfig {
   int id;
   std::string listen_address;
@@ -27,10 +36,13 @@ struct ServerConfig {
   RaftConfig raft = {};
   uint32_t shard_id = 0;     // this node's cluster owns the slots of this shard
   uint32_t shard_count = 1;  // 1..64; 1 means unsharded
+  InitialSlots initial_slots = InitialSlots::kEven;
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
   // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
   std::function<void()> snapshot_test_gate = {};
+  // Test seam: called by Put/Delete after the slot check and before the entry is proposed.
+  std::function<void()> submit_test_gate = {};
 };
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore
@@ -83,6 +95,13 @@ class KvServer {
   void Stop();  // graceful
   int Port() const;
   RaftNode& Raft();
+
+  // TEST ONLY. Proposes a SlotCommand through Raft (leader only) and waits until this node has
+  // applied it. Returns its log index, or nullopt if this node is not the leader or the wait timed
+  // out. The result of applying (applied or ignored) is not reported: read the table back.
+  std::optional<uint64_t> ProposeSlotCommandForTest(const SlotCommand& cmd);
+  // TEST ONLY. The local state machine's key-value store, for comparing replicas.
+  const KvStore& StoreForTest() const;
 
  private:
   struct Impl;

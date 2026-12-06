@@ -65,8 +65,11 @@ service RaftService {
 }
 
 // TIMEOUT is indeterminate: the write may still commit later. Delete retries are not exactly-once.
-// WRONG_SHARD: the key belongs to another shard, so the client's shard map disagrees with this
-// server. Do not retry and do not follow a leader hint (none is sent); fix the map.
+// WRONG_SHARD: the key's slot is not served by this shard (never owned, or handed off). The reply
+// carries owner_shard and owner_ver: the shard this server's slot table says owns the slot, and the
+// slot's version. Static clients treat it as a map mismatch and do not retry.
+// MIGRATING: the slot is being moved (writes while exporting, any access while importing). The
+// request was not applied; retry the same shard after a short backoff.
 enum Code {
   OK = 0;
   NOT_LEADER = 1;
@@ -74,6 +77,7 @@ enum Code {
   INVALID_ARGUMENT = 3;
   UNAVAILABLE = 4;
   WRONG_SHARD = 5;
+  MIGRATING = 6;
 }
 
 message PutRequest {
@@ -84,6 +88,8 @@ message PutRequest {
 message PutResponse {
   Code code = 1;
   string leader_address = 2;  // hint for NOT_LEADER, empty if unknown
+  uint32 owner_shard = 3;     // WRONG_SHARD only: owner of the slot by this server's table
+  uint64 owner_ver = 4;       // WRONG_SHARD only: the slot's version in that table
 }
 
 message GetRequest {
@@ -95,6 +101,8 @@ message GetResponse {
   string leader_address = 2;
   bool found = 3;
   bytes value = 4;
+  uint32 owner_shard = 5;  // WRONG_SHARD only
+  uint64 owner_ver = 6;    // WRONG_SHARD only
 }
 
 message DeleteRequest {
@@ -105,6 +113,8 @@ message DeleteResponse {
   Code code = 1;
   string leader_address = 2;
   bool existed = 3;
+  uint32 owner_shard = 4;  // WRONG_SHARD only
+  uint64 owner_ver = 5;    // WRONG_SHARD only
 }
 
 message StatusRequest {}
@@ -122,9 +132,38 @@ message StatusResponse {
   uint32 shard_count = 10;
 }
 
+// Numbering matches kvstore::SlotState.
+enum SlotStateCode {
+  SLOT_OWNED = 0;
+  SLOT_EXPORTING = 1;
+  SLOT_HANDED_OFF = 2;
+  SLOT_IMPORTING = 3;
+  SLOT_NOT_OWNED = 4;
+  SLOT_UNINIT = 5;
+}
+
+message SlotEntry {
+  SlotStateCode state = 1;
+  uint32 owner = 2;
+  uint32 peer = 3;
+  uint64 ver = 4;
+}
+
+message GetSlotMapRequest {}
+
+// The slot table of the answering replica, read locally without ReadIndex: a follower may lag.
+// initialized is false (and slots empty) until the shard's SLOT_INIT entry is applied there.
+message GetSlotMapResponse {
+  Code code = 1;
+  bool initialized = 2;
+  uint32 shard_id = 3;
+  repeated SlotEntry slots = 4;  // 256 entries, index = slot
+}
+
 service KvService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Get(GetRequest) returns (GetResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc Status(StatusRequest) returns (StatusResponse);
+  rpc GetSlotMap(GetSlotMapRequest) returns (GetSlotMapResponse);
 }
