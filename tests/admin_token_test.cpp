@@ -1,6 +1,7 @@
 #include "kvstore/admin_token.h"
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -76,6 +77,32 @@ TEST_F(AdminTokenFileTest, RejectsBadFilesWithAnErrorThatNeverContainsTheToken) 
     EXPECT_FALSE(error.empty()) << test.name;
     EXPECT_EQ(error.find("secret-in-a-bad-file"), std::string::npos) << test.name;
   }
+}
+
+TEST_F(AdminTokenFileTest, RejectsGroupWritableFilesSymlinksAndForeignOwners) {
+  std::string error;
+  EXPECT_FALSE(LoadAdminToken(Write("tok", fs::perms::owner_read | fs::perms::group_write), error));
+  EXPECT_FALSE(error.empty());
+  fs::path real = Write("tok");
+  fs::path link = dir_ / "link";
+  fs::create_symlink(real, link);
+  error.clear();
+  EXPECT_FALSE(LoadAdminToken(link, error).has_value()) << "a symlink must not be followed";
+  EXPECT_FALSE(error.empty());
+  EXPECT_EQ(LoadAdminToken(real, error), "tok");
+  if (geteuid() != 0) {
+    GTEST_SKIP() << "needs root to chown";
+  }
+  ASSERT_EQ(chown(real.c_str(), 12345, static_cast<gid_t>(-1)), 0);
+  error.clear();
+  EXPECT_FALSE(LoadAdminToken(real, error).has_value()) << "owner is neither us nor root";
+  EXPECT_FALSE(error.empty());
+}
+
+TEST_F(AdminTokenFileTest, ReadIsBoundedByTheFileSize) {
+  std::string error;
+  EXPECT_FALSE(LoadAdminToken(Write(std::string(1 << 20, 'a')), error).has_value());
+  EXPECT_FALSE(error.empty());
 }
 
 TEST(TokenMatchesTest, ComparesWholeStringsOnly) {

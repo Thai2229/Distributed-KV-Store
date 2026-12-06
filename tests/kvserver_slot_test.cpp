@@ -1326,6 +1326,47 @@ TEST_F(KvServerAdminTest, ChecksumMatchesBetweenExportingSourceAndImportingTarge
   }
 }
 
+TEST_F(KvServerAdminTest, EveryScanPageFitsAnImportBatchEvenNextToAMaxSizeValue) {
+  auto source = StartSingle(kShard0, 2, "fit_a");
+  auto target = StartSingle(kShard1, 2, "fit_b");
+  std::string from = AddrOf(*source);
+  std::string to = AddrOf(*target);
+  uint32_t slot = kvstore::SlotOf(KeyFor(kShard0, 2));
+  std::vector<std::string> keys = KeysInSlot(slot, 301);
+  for (std::size_t i = 0; i + 1 < keys.size(); ++i) {
+    ASSERT_EQ(Put(from, keys[i], std::string(150, 'a')).code, v1::OK);
+  }
+  ASSERT_EQ(Put(from, keys.back(), std::string(kvstore::kMaxValueBytes, 'b')).code, v1::OK);
+  ASSERT_TRUE(SlotAdmin(from, v1::SLOT_CMD_EXPORT_BEGIN, slot, 1, 2).resp.applied());
+  ASSERT_TRUE(SlotAdmin(to, v1::SLOT_CMD_IMPORT_BEGIN, slot, 0, 2).resp.applied());
+  std::string cursor;
+  int pages = 0;
+  for (;;) {
+    auto page = Scan(from, slot, cursor, kvstore::kMaxScanPageBytes);
+    ASSERT_EQ(page.resp.code(), v1::OK);
+    ASSERT_GE(page.resp.entries_size(), 1);
+    Pairs batch;
+    for (const v1::KeyValue& entry : page.resp.entries()) {
+      batch.emplace_back(entry.key(), entry.value());
+    }
+    auto imported = Import(to, slot, 2, batch);
+    ASSERT_EQ(imported.resp.code(), v1::OK) << "page " << pages;
+    ASSERT_TRUE(imported.resp.applied());
+    ++pages;
+    if (page.resp.done()) {
+      break;
+    }
+    ASSERT_EQ(page.resp.next_cursor(), page.resp.entries(page.resp.entries_size() - 1).key());
+    cursor = page.resp.next_cursor();
+  }
+  EXPECT_GE(pages, 2);
+  auto a = Checksum(from, slot);
+  auto b = Checksum(to, slot);
+  EXPECT_EQ(a.resp.count(), 301U);
+  EXPECT_EQ(b.resp.count(), 301U);
+  EXPECT_EQ(a.resp.crc(), b.resp.crc());
+}
+
 TEST_F(KvServerAdminTest, ChecksumDiffersWhenTheTargetHoldsDifferentData) {
   auto source = StartSingle(kShard0, 2, "csum_a");
   auto target = StartSingle(kShard1, 2, "csum_b");
@@ -1526,6 +1567,13 @@ TEST_F(KvServerAdminTest, MalformedRequestsAreInvalidArgumentAndNeverReachTheLog
   invalid(SlotAdmin(addr, v1::SLOT_CMD_HANDOFF, slot, kShard0, 2).resp.code(), "peer == self");
   invalid(SlotAdmin(addr, v1::SLOT_CMD_IMPORT_BEGIN, slot, kShard0, 2).resp.code(), "peer == self");
   invalid(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 64, 2).resp.code(), "peer 64");
+  invalid(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 2, 2).resp.code(), "peer >= count");
+  invalid(SlotAdmin(addr, v1::SLOT_CMD_IMPORT_BEGIN, slot, 63, 2).resp.code(), "peer >= count");
+  invalid(SlotAdmin(addr, v1::SLOT_CMD_HANDOFF, slot, 1, (1ULL << 40) + 1).resp.code(),
+          "ver 2^40+1");
+  invalid(SlotAdmin(addr, v1::SLOT_CMD_PURGE, slot, 0, UINT64_MAX).resp.code(), "ver max");
+  invalid(Import(addr, slot, (1ULL << 40) + 1, {{"k", "v"}}).resp.code(), "import ver 2^40+1");
+  EXPECT_EQ(SlotAdmin(addr, v1::SLOT_CMD_PURGE, slot, 0, 1ULL << 40).resp.code(), v1::OK);
   invalid(SlotAdmin(addr, v1::SLOT_CMD_PURGE, slot, 1, 2).resp.code(), "peer on a peerless kind");
   invalid(SlotAdmin(addr, v1::SLOT_CMD_EXPORT_ABORT, slot, 1, 2).resp.code(), "peer on abort");
 
@@ -1698,6 +1746,42 @@ TEST_F(KvServerAdminFlagTest, AGoodTokenFileEnablesAdminRpcsAndANewlineIsStrippe
             grpc::StatusCode::OK);
   EXPECT_EQ(Terminate(pid), 0);
   EXPECT_EQ(ErrText().find("file-token-1234"), std::string::npos) << "the token must not be logged";
+}
+
+TEST_F(KvServerAdminFlagTest, DeniedAdminCallsAndDestructiveCommandsAreLoggedWithoutTheToken) {
+  fs::path file = TokenFile("audit", "audit-token-9876\n");
+  std::string addr = Addr(FreePorts(1).at(0));
+  pid_t pid = Spawn(addr, dir_ / "audit_data",
+                    {"--shard-count", "2", "--admin-token-file", file.string()}, ErrFile());
+  ASSERT_TRUE(WaitFor([&] { return Initialized(addr); })) << ErrText();
+  uint32_t slot = kvstore::SlotOf(KeyFor(kShard0, 2));
+  EXPECT_EQ(Checksum(addr, slot, std::string("wrong-token-xyz")).status.error_code(),
+            grpc::StatusCode::PERMISSION_DENIED);
+  ASSERT_TRUE(
+      SlotAdmin(addr, v1::SLOT_CMD_EXPORT_BEGIN, slot, 1, 2, std::string("audit-token-9876"))
+          .resp.applied());
+  ASSERT_TRUE(
+      SlotAdmin(addr, v1::SLOT_CMD_EXPORT_ABORT, slot, 0, 2, std::string("audit-token-9876"))
+          .resp.applied());
+  for (int i = 0; i < 40; ++i) {
+    SlotAdmin(addr, v1::SLOT_CMD_PURGE, slot, 0, 2, std::nullopt);
+  }
+  EXPECT_EQ(Terminate(pid), 0);
+  std::string log = ErrText();
+  EXPECT_NE(log.find("denied"), std::string::npos) << log;
+  EXPECT_NE(log.find("SlotChecksum"), std::string::npos) << log;
+  EXPECT_NE(log.find("EXPORT_ABORT"), std::string::npos) << log;
+  EXPECT_NE(log.find("slot " + std::to_string(slot)), std::string::npos) << log;
+  EXPECT_EQ(log.find("audit-token-9876"), std::string::npos);
+  EXPECT_EQ(log.find("wrong-token-xyz"), std::string::npos);
+  EXPECT_EQ(log.find("EXPORT_BEGIN"), std::string::npos) << "only destructive commands are logged";
+  std::size_t denied_lines = 0;
+  for (std::size_t at = log.find("admin call denied"); at != std::string::npos;
+       at = log.find("admin call denied", at + 1)) {
+    ++denied_lines;
+  }
+  EXPECT_GE(denied_lines, 1U);
+  EXPECT_LE(denied_lines, 20U) << "denied-call lines are rate limited to about 10 per second";
 }
 
 TEST_F(KvServerAdminFlagTest, WithoutTheFlagAdminRpcsAreRefused) {
