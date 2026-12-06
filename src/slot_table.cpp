@@ -16,9 +16,11 @@ constexpr std::size_t kCommandInitBytes = kCommandHeaderBytes + std::size_t{kSlo
 constexpr uint8_t kMaxKind = SlotCommand::kPurge;
 
 constexpr std::string_view kTableMagic = "SLTB";
+constexpr std::string_view kUninitMagic = "SLTU";  // explicit "table present, not initialized"
 constexpr uint32_t kTableVersion = 1;
 constexpr std::size_t kTableHeaderBytes = 4 + 4 + 4;
 constexpr std::size_t kTableSlotBytes = 1 + 4 + 4 + 8;
+constexpr std::size_t kUninitBytes = kTableHeaderBytes + 4;
 constexpr std::size_t kTableBytes = kTableHeaderBytes + std::size_t{kSlots} * kTableSlotBytes + 4;
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): value then byte count, local helper
@@ -173,7 +175,7 @@ ApplyResult SlotTable::Apply(const SlotCommand& cmd) {
     return ApplyResult::kIgnored;
   }
   SlotInfo& info = slots_[cmd.slot];
-  // pending ver of an in-flight export/import is always info.ver + 1
+  // pending ver of an in-flight export/import is always info.ver + 1; aborts consume that ver
   switch (cmd.kind) {
     case SlotCommand::kExportBegin:
       if (info.state == SlotState::kOwned && cmd.ver == info.ver + 1) {
@@ -186,6 +188,7 @@ ApplyResult SlotTable::Apply(const SlotCommand& cmd) {
       if (info.state == SlotState::kExporting && cmd.ver == info.ver + 1) {
         info.state = SlotState::kOwned;
         info.peer = self_;
+        info.ver = cmd.ver;
         return ApplyResult::kApplied;
       }
       break;
@@ -198,7 +201,10 @@ ApplyResult SlotTable::Apply(const SlotCommand& cmd) {
       }
       break;
     case SlotCommand::kImportBegin:
-      if (info.state == SlotState::kNotOwned && cmd.ver == info.ver + 1) {
+      // This shard may not have seen the slot's last moves, so any newer ver is accepted; the
+      // recorded ver is raised so the pending ver is again info.ver + 1 and ver stays monotone.
+      if (info.state == SlotState::kNotOwned && cmd.ver > info.ver) {
+        info.ver = cmd.ver - 1;
         info.state = SlotState::kImporting;
         info.owner = cmd.peer;
         info.peer = cmd.peer;
@@ -214,6 +220,7 @@ ApplyResult SlotTable::Apply(const SlotCommand& cmd) {
     case SlotCommand::kImportAbort:
       if (info.state == SlotState::kImporting && cmd.ver == info.ver + 1) {
         info.state = SlotState::kNotOwned;
+        info.ver = cmd.ver;
         return ApplyResult::kApplied;
       }
       break;
@@ -238,12 +245,16 @@ std::array<uint32_t, 256> SlotTable::OwnerMap() const {
 }
 
 std::string SlotTable::Serialize() const {
-  if (!initialized_) {
-    return "";
-  }
   std::string out(kTableMagic);
+  if (!initialized_) {
+    out = std::string(kUninitMagic);
+  }
   PutLe(out, kTableVersion, 4);
   PutLe(out, self_, 4);
+  if (!initialized_) {
+    PutLe(out, Crc32(out), 4);
+    return out;
+  }
   for (const SlotInfo& info : slots_) {
     PutLe(out, static_cast<uint8_t>(info.state), 1);
     PutLe(out, info.owner, 4);
@@ -255,7 +266,9 @@ std::string SlotTable::Serialize() const {
 }
 
 bool SlotTable::Restore(std::string_view data, SlotTable& out) {
-  if (data.empty()) {
+  if (data.size() == kUninitBytes && data.substr(0, 4) == kUninitMagic &&
+      GetLe(data, 4, 4) == kTableVersion && GetLe(data, 8, 4) == out.self_ &&
+      GetLe(data, kUninitBytes - 4, 4) == Crc32(data.substr(0, kUninitBytes - 4))) {
     out.slots_.fill(SlotInfo{SlotState::kUninit, out.self_, out.self_, 0});
     out.initialized_ = false;
     return true;

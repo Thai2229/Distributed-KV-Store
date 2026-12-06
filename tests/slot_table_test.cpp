@@ -110,7 +110,7 @@ TEST(SlotTable, StartsUninitialized) {
   EXPECT_EQ(table.Info(0).state, SlotState::kUninit);
   EXPECT_EQ(table.Serves(0, false), ServeResult::kUninitialized);
   EXPECT_EQ(table.Serves(255, true), ServeResult::kUninitialized);
-  EXPECT_EQ(table.Serialize(), "");
+  EXPECT_FALSE(table.Serialize().empty());  // explicit uninitialized marker, see snapshot tests
 }
 
 TEST(SlotTable, ConstructorAndRangeChecks) {
@@ -162,7 +162,7 @@ TEST(SlotTable, InitOnlyOnceAndOnlyWellFormed) {
   bad_owner[17] = SlotTable::kMaxShards;
   EXPECT_FALSE(IsApplied(fresh, InitCmd(bad_owner)));
   EXPECT_FALSE(fresh.Initialized());
-  EXPECT_EQ(fresh.Serialize(), "");
+  EXPECT_EQ(fresh.Serialize(), SlotTable(kSelf).Serialize());
 }
 
 // Serves() truth table for every state.
@@ -248,6 +248,10 @@ TEST(SlotTable, EveryStateCommandPair) {
               expected =
                   !row.uses_peer || (peer != kSelf && (kind != Kind::kHandoff || peer == kOther));
             }
+            // ImportBegin from kNotOwned accepts any ver above the recorded one.
+            if (row.state == state && row.kind == kind && kind == Kind::kImportBegin && ver > 1) {
+              expected = peer != kSelf;
+            }
           }
           bool got = IsApplied(table, Cmd(kind, slot, peer, ver));
           EXPECT_EQ(got, expected)
@@ -263,8 +267,8 @@ TEST(SlotTable, EveryStateCommandPair) {
   }
   // Peer-less kinds apply for all 3 peer values; Begin kinds for any peer but self (2); Handoff
   // only for the export target (1). kOwned: 2, kExporting: abort 3 + handoff 1, kHandedOff: 3,
-  // kNotOwned: 2, kImporting: 3 + 3.
-  EXPECT_EQ(applied_total, 2 + 3 + 1 + 3 + 2 + 3 + 3);
+  // kNotOwned: ImportBegin at ver 2..4 for 2 peers = 6, kImporting: 3 + 3.
+  EXPECT_EQ(applied_total, 2 + 3 + 1 + 3 + 6 + 3 + 3);
   for (Kind kind : kAllKinds) {
     if (kind == Kind::kInit) {
       continue;
@@ -279,30 +283,31 @@ TEST(SlotTable, TransitionResults) {
   SlotTable table = MakeTable(kSelf);
   EXPECT_TRUE(IsApplied(table, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2)));
   ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kExporting, kSelf, kOther, 1});
-  // Abort restores kOwned with the ORIGINAL ver.
+  // Abort consumes the attempted ver: kOwned again, but ver is now 2.
   EXPECT_TRUE(IsApplied(table, Cmd(Kind::kExportAbort, kOwnedSlot, 0, 2)));
-  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kOwned, kSelf, kSelf, 1});
-  // A fresh attempt after an abort must again use ver 2 (ver only moved on completion).
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2)));
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kHandoff, kOwnedSlot, kOther, 2)));
-  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kHandedOff, kOther, kOther, 2});
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kPurge, kOwnedSlot, 0, 2)));
-  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kNotOwned, kOther, kOther, 2});
-  // Getting the slot back needs ver 3.
-  EXPECT_FALSE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kOther, 2)));
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kOther, 3)));
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportAbort, kOwnedSlot, 0, 3)));
-  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kNotOwned, kOther, kOther, 2});
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kThird, 3)));
-  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 3)));
-  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kOwned, kSelf, kSelf, 3});
+  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kOwned, kSelf, kSelf, 2});
+  // A fresh attempt after an abort must use ver 3; the burnt ver 2 is dead.
+  EXPECT_FALSE(IsApplied(table, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 3)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kHandoff, kOwnedSlot, kOther, 3)));
+  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kHandedOff, kOther, kOther, 3});
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kPurge, kOwnedSlot, 0, 3)));
+  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kNotOwned, kOther, kOther, 3});
+  // Getting the slot back needs a ver above 3.
+  EXPECT_FALSE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kOther, 3)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kOther, 4)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportAbort, kOwnedSlot, 0, 4)));
+  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kNotOwned, kOther, kOther, 4});
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kOwnedSlot, kThird, 5)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 5)));
+  ExpectSameInfo(table.Info(kOwnedSlot), {SlotState::kOwned, kSelf, kSelf, 5});
 }
 
 TEST(SlotTable, ImportAbortRecordsTheImportSourceAsOwner) {
   SlotTable table = MakeTable(kSelf);
   EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kNotOwnedSlot, kThird, 2)));
   EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportAbort, kNotOwnedSlot, 0, 2)));
-  ExpectSameInfo(table.Info(kNotOwnedSlot), {SlotState::kNotOwned, kThird, kThird, 1});
+  ExpectSameInfo(table.Info(kNotOwnedSlot), {SlotState::kNotOwned, kThird, kThird, 2});
 }
 
 TEST(SlotTable, HandoffMustNameTheExportTarget) {
@@ -434,18 +439,179 @@ TEST(SlotTable, MigrationThereAndBackAgain) {
   ExpectSameInfo(p.t.Info(kOwnedSlot), {SlotState::kNotOwned, kSelf, kSelf, 3});
 }
 
-TEST(SlotTable, AbortBeforeHandoffRestoresOriginalOwnershipAndVer) {
+TEST(SlotTable, AbortBeforeHandoffRestoresOwnershipAndConsumesTheVer) {
   Pair p;
-  std::string s_before = p.s.Serialize();
-  std::string t_before = p.t.Serialize();
   ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 2)));
   ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2)));
   p.Check();
   ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportAbort, kOwnedSlot, kOther, 2)));
   ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportAbort, kOwnedSlot, kSelf, 2)));
   p.Check();
+  ExpectSameInfo(p.s.Info(kOwnedSlot), {SlotState::kOwned, kSelf, kSelf, 2});
+  ExpectSameInfo(p.t.Info(kOwnedSlot), {SlotState::kNotOwned, kSelf, kSelf, 2});
+  EXPECT_EQ(p.s.Serves(kOwnedSlot, true), ServeResult::kServe);
+  EXPECT_EQ(p.t.Serves(kOwnedSlot, true), ServeResult::kWrongShard);
+  // The re-attempt uses ver 3 and completes.
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 3)));
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 3)));
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kHandoff, kOwnedSlot, kOther, 3)));
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 3)));
+  ExpectSameInfo(p.t.Info(kOwnedSlot), {SlotState::kOwned, kOther, kOther, 3});
+}
+
+// A delayed or replayed command of an aborted attempt (ver 2) must not touch the re-attempt
+// (ver 3), whatever state it finds.
+TEST(SlotTable, StaleCommandsOfAnAbortedAttemptAreIgnored) {
+  Pair p;
+  const SlotCommand old_export_begin = Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2);
+  const SlotCommand old_handoff = Cmd(Kind::kHandoff, kOwnedSlot, kOther, 2);
+  const SlotCommand old_export_abort = Cmd(Kind::kExportAbort, kOwnedSlot, kOther, 2);
+  const SlotCommand old_import_begin = Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 2);
+  const SlotCommand old_import_commit = Cmd(Kind::kImportCommit, kOwnedSlot, 0, 2);
+  const SlotCommand old_import_abort = Cmd(Kind::kImportAbort, kOwnedSlot, 0, 2);
+  ASSERT_TRUE(IsApplied(p.t, old_import_begin));
+  ASSERT_TRUE(IsApplied(p.s, old_export_begin));
+  ASSERT_TRUE(IsApplied(p.s, old_export_abort));
+  ASSERT_TRUE(IsApplied(p.t, old_import_abort));
+
+  // Between the abort and the re-attempt.
+  for (const SlotCommand& cmd : {old_export_begin, old_handoff, old_export_abort}) {
+    EXPECT_FALSE(IsApplied(p.s, cmd));
+  }
+  for (const SlotCommand& cmd : {old_import_begin, old_import_commit, old_import_abort}) {
+    EXPECT_FALSE(IsApplied(p.t, cmd));
+  }
+
+  // During the re-attempt.
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 3)));
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 3)));
+  std::string s_before = p.s.Serialize();
+  std::string t_before = p.t.Serialize();
+  for (const SlotCommand& cmd : {old_export_begin, old_handoff, old_export_abort}) {
+    EXPECT_FALSE(IsApplied(p.s, cmd));
+  }
+  for (const SlotCommand& cmd : {old_import_begin, old_import_commit, old_import_abort}) {
+    EXPECT_FALSE(IsApplied(p.t, cmd));
+  }
   EXPECT_EQ(p.s.Serialize(), s_before);
   EXPECT_EQ(p.t.Serialize(), t_before);
+  EXPECT_EQ(p.s.Serves(kOwnedSlot, false), ServeResult::kServe);
+  EXPECT_EQ(p.s.Serves(kOwnedSlot, true), ServeResult::kMigrating);
+
+  // After the re-attempt completed.
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kHandoff, kOwnedSlot, kOther, 3)));
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 3)));
+  s_before = p.s.Serialize();
+  t_before = p.t.Serialize();
+  for (const SlotCommand& cmd : {old_export_begin, old_handoff, old_export_abort, old_import_begin,
+                                 old_import_commit, old_import_abort}) {
+    EXPECT_FALSE(IsApplied(p.s, cmd));
+    EXPECT_FALSE(IsApplied(p.t, cmd));
+  }
+  EXPECT_EQ(p.s.Serialize(), s_before);
+  EXPECT_EQ(p.t.Serialize(), t_before);
+}
+
+// Three shards: a slot may move to a shard other than its previous owner, whose recorded ver is
+// stale (C never heard of the A->B move).
+struct Trio {
+  SlotTable a{0};
+  SlotTable b{1};
+  SlotTable c{2};
+
+  Trio() {
+    std::vector<uint32_t> owners(256, 0);  // shard 0 owns everything at ver 1
+    for (SlotTable* table : {&a, &b, &c}) {
+      EXPECT_EQ(table->Apply(InitCmd(owners)), ApplyResult::kApplied);
+    }
+  }
+
+  void Move(SlotTable& from, uint32_t from_id, SlotTable& to, uint32_t to_id, uint64_t ver) {
+    ASSERT_TRUE(IsApplied(to, Cmd(Kind::kImportBegin, kOwnedSlot, from_id, ver)));
+    ASSERT_TRUE(IsApplied(from, Cmd(Kind::kExportBegin, kOwnedSlot, to_id, ver)));
+    ASSERT_TRUE(IsApplied(from, Cmd(Kind::kHandoff, kOwnedSlot, to_id, ver)));
+    ASSERT_TRUE(IsApplied(to, Cmd(Kind::kImportCommit, kOwnedSlot, 0, ver)));
+    ASSERT_TRUE(IsApplied(from, Cmd(Kind::kPurge, kOwnedSlot, 0, ver)));
+  }
+
+  int WriteServers() const {
+    int n = 0;
+    for (const SlotTable* table : {&a, &b, &c}) {
+      if (table->Serves(kOwnedSlot, true) == ServeResult::kServe) {
+        ++n;
+      }
+    }
+    return n;
+  }
+};
+
+TEST(SlotTable, ThreeShardsMoveToAShardOtherThanThePreviousOwner) {
+  Trio trio;
+  EXPECT_EQ(trio.c.Info(kOwnedSlot).ver, 1U);
+  trio.Move(trio.a, 0, trio.b, 1, 2);
+  EXPECT_EQ(trio.WriteServers(), 1);
+  // C is still at ver 1 and has not seen the first move; the second move is ver 3.
+  ExpectSameInfo(trio.c.Info(kOwnedSlot), {SlotState::kNotOwned, 0, 0, 1});
+  ASSERT_TRUE(IsApplied(trio.c, Cmd(Kind::kImportBegin, kOwnedSlot, 1, 3)));
+  ExpectSameInfo(trio.c.Info(kOwnedSlot), {SlotState::kImporting, 1, 1, 2});
+  ASSERT_TRUE(IsApplied(trio.b, Cmd(Kind::kExportBegin, kOwnedSlot, 2, 3)));
+  ASSERT_TRUE(IsApplied(trio.b, Cmd(Kind::kHandoff, kOwnedSlot, 2, 3)));
+  ASSERT_TRUE(IsApplied(trio.c, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 3)));
+  ASSERT_TRUE(IsApplied(trio.b, Cmd(Kind::kPurge, kOwnedSlot, 0, 3)));
+  EXPECT_EQ(trio.WriteServers(), 1);
+  ExpectSameInfo(trio.c.Info(kOwnedSlot), {SlotState::kOwned, 2, 2, 3});
+  ExpectSameInfo(trio.b.Info(kOwnedSlot), {SlotState::kNotOwned, 2, 2, 3});
+  ExpectSameInfo(trio.a.Info(kOwnedSlot), {SlotState::kNotOwned, 1, 1, 2});
+}
+
+TEST(SlotTable, ThreeShardsAroundTheRingAndBackKeepsVerMonotone) {
+  Trio trio;
+  trio.Move(trio.a, 0, trio.b, 1, 2);
+  trio.Move(trio.b, 1, trio.c, 2, 3);
+  trio.Move(trio.c, 2, trio.a, 0, 4);  // A last saw ver 2
+  trio.Move(trio.a, 0, trio.c, 2, 5);  // and back to C
+  trio.Move(trio.c, 2, trio.b, 1, 6);
+  EXPECT_EQ(trio.WriteServers(), 1);
+  ExpectSameInfo(trio.b.Info(kOwnedSlot), {SlotState::kOwned, 1, 1, 6});
+  // A table never goes back to an older ver, so an old attempt cannot be replayed.
+  EXPECT_FALSE(IsApplied(trio.a, Cmd(Kind::kImportBegin, kOwnedSlot, 1, 3)));
+  EXPECT_FALSE(IsApplied(trio.c, Cmd(Kind::kImportBegin, kOwnedSlot, 0, 2)));
+  EXPECT_FALSE(IsApplied(trio.c, Cmd(Kind::kImportBegin, kOwnedSlot, 0, 5)));
+}
+
+TEST(SlotTable, ImportBeginAtAnOldOrEqualVerIsIgnored) {
+  SlotTable table = MakeTable(kSelf);
+  ASSERT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kNotOwnedSlot, kOther, 5)));
+  ASSERT_TRUE(IsApplied(table, Cmd(Kind::kImportAbort, kNotOwnedSlot, 0, 5)));
+  ExpectSameInfo(table.Info(kNotOwnedSlot), {SlotState::kNotOwned, kOther, kOther, 5});
+  for (uint64_t ver = 0; ver <= 5; ++ver) {
+    EXPECT_FALSE(IsApplied(table, Cmd(Kind::kImportBegin, kNotOwnedSlot, kOther, ver)));
+  }
+  EXPECT_FALSE(IsApplied(table, Cmd(Kind::kImportBegin, kNotOwnedSlot, kSelf, 6)));
+  EXPECT_TRUE(IsApplied(table, Cmd(Kind::kImportBegin, kNotOwnedSlot, kOther, 6)));
+}
+
+// KNOWN GAP, documented on purpose: a SlotTable only sees its own log. T cannot tell that S never
+// exported the slot, so T alone accepts ImportBegin(ver) followed directly by ImportCommit(ver) and
+// then serves the slot while S still serves it too. The server/coordinator layer must therefore
+// only send ImportCommit after S's Handoff succeeded (and S's table agrees), and must never send
+// commands to T for a ver S has not agreed to. Do not "fix" this test by changing SlotTable alone.
+TEST(SlotTable, CrossShardGapTAloneAcceptsCommitWithoutSHandoff) {
+  Pair p;
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 2)));
+  EXPECT_TRUE(IsApplied(p.t, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 2)));
+  EXPECT_EQ(p.t.Serves(kOwnedSlot, true), ServeResult::kServe);
+  EXPECT_EQ(p.s.Serves(kOwnedSlot, true), ServeResult::kServe);  // two writers: invariant I1 broken
+}
+
+// Same gap for a commit racing an abort of the other side: S aborts while T commits.
+TEST(SlotTable, CrossShardGapSAbortDoesNotStopTCommit) {
+  Pair p;
+  ASSERT_TRUE(IsApplied(p.t, Cmd(Kind::kImportBegin, kOwnedSlot, kSelf, 2)));
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportBegin, kOwnedSlot, kOther, 2)));
+  ASSERT_TRUE(IsApplied(p.s, Cmd(Kind::kExportAbort, kOwnedSlot, kOther, 2)));
+  EXPECT_TRUE(IsApplied(p.t, Cmd(Kind::kImportCommit, kOwnedSlot, 0, 2)));
+  EXPECT_EQ(p.t.Serves(kOwnedSlot, true), ServeResult::kServe);
   EXPECT_EQ(p.s.Serves(kOwnedSlot, true), ServeResult::kServe);
 }
 
@@ -713,12 +879,43 @@ TEST(SlotTableSnapshot, RoundTripsAllStates) {
   EXPECT_EQ(restored.OwnerMap(), table.OwnerMap());
 }
 
-TEST(SlotTableSnapshot, EmptyMeansUninitializedAndResetsTheTable) {
+// An uninitialized table has an explicit, non-empty encoding; only a payload with NO table
+// section at all (legacy snapshot) is "uninitialized", and the caller then does not call Restore.
+TEST(SlotTableSnapshot, UninitializedTableHasAnExplicitMarker) {
+  SlotTable uninit(kSelf);
+  std::string bytes = uninit.Serialize();
+  EXPECT_FALSE(bytes.empty());
   SlotTable table = MakeTable(kSelf);
-  ASSERT_TRUE(SlotTable::Restore("", table));
+  ASSERT_TRUE(SlotTable::Restore(bytes, table));
   EXPECT_FALSE(table.Initialized());
-  EXPECT_EQ(table.Serialize(), "");
+  EXPECT_EQ(table.Serialize(), bytes);
   EXPECT_EQ(table.Serves(0, false), ServeResult::kUninitialized);
+  SlotTable other(kOther);
+  EXPECT_FALSE(SlotTable::Restore(bytes, other));  // marker is per shard too
+  std::string flipped = bytes;
+  flipped.back() = static_cast<char>(flipped.back() ^ 1);
+  EXPECT_FALSE(SlotTable::Restore(flipped, table));
+}
+
+TEST(SlotTableSnapshot, EmptyPayloadIsRejectedAndNeverResetsOwnership) {
+  SlotTable table = MakeTable(kSelf);
+  std::string before = table.Serialize();
+  EXPECT_FALSE(SlotTable::Restore("", table));
+  EXPECT_TRUE(table.Initialized());
+  EXPECT_EQ(table.Serialize(), before);
+  EXPECT_EQ(table.Serves(kOwnedSlot, true), ServeResult::kServe);
+}
+
+TEST(SlotTableSnapshot, InitAfterRestoreOfAnInitializedTableIsIgnored) {
+  SlotTable restored(kSelf);
+  ASSERT_TRUE(SlotTable::Restore(BusyTable().Serialize(), restored));
+  std::string before = restored.Serialize();
+  EXPECT_FALSE(IsApplied(restored, InitCmd(std::vector<uint32_t>(256, kOther))));
+  EXPECT_EQ(restored.Serialize(), before);
+  // A restored uninitialized table still accepts the one kInit.
+  SlotTable fresh(kSelf);
+  ASSERT_TRUE(SlotTable::Restore(SlotTable(kSelf).Serialize(), fresh));
+  EXPECT_TRUE(IsApplied(fresh, InitCmd(HalfSplit())));
 }
 
 TEST(SlotTableSnapshot, RejectsEverySingleBitFlipAndLeavesOutUntouched) {

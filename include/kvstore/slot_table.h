@@ -14,8 +14,11 @@ enum class SlotState : uint8_t { kOwned, kExporting, kHandedOff, kImporting, kNo
 // owner: the shard that owns the slot by this table's knowledge (self for kOwned/kExporting, the
 // target for kHandedOff, the recorded owner for kNotOwned, the source for kImporting). peer: the
 // other shard involved (exporting-to / importing-from / handed-off-to); equals owner otherwise.
-// ver: bumped only by a COMPLETED ownership change. While kExporting/kImporting it is still the
-// original ver and the pending ver is ver + 1; kHandedOff already carries the new ver.
+// ver: never decreases. While kExporting/kImporting it is the last settled ver and the pending ver
+// is ver + 1; kHandedOff already carries the new ver. An abort CONSUMES the pending ver (ver
+// becomes it), so a stale command of the aborted attempt can never match a later attempt, which
+// must use a higher ver. ImportBegin on a kNotOwned slot accepts any ver above the recorded one
+// (this shard may have missed earlier moves) and raises the recorded ver to ver - 1.
 struct SlotInfo {
   SlotState state;
   uint32_t owner;
@@ -73,12 +76,14 @@ class SlotTable {
   ApplyResult Apply(const SlotCommand& cmd);
   std::array<uint32_t, 256> OwnerMap() const;
 
-  // Empty string when uninitialized (so old snapshots without a table load as uninitialized).
-  // Otherwise: ["SLTB"][u32 version=1][u32 self][256 x (u8 state, u32 owner, u32 peer, u64 ver)]
-  // [u32 crc32 of everything before] = 4368 bytes.
+  // Never empty. Uninitialized: ["SLTU"][u32 version=1][u32 self][u32 crc32] = 16 bytes, so an
+  // empty or truncated table section is an error, not "uninitialized". Only a snapshot payload
+  // with no table section at all (legacy, documented) means uninitialized: the caller then keeps
+  // a fresh SlotTable and does not call Restore. Initialized: ["SLTB"][u32 version=1][u32 self]
+  // [256 x (u8 state, u32 owner, u32 peer, u64 ver)][u32 crc32 of everything before] = 4368 bytes.
   std::string Serialize() const;
-  // Returns false (and leaves `out` untouched) on any malformed input, including a table written
-  // by a different self shard. Empty input resets `out` to uninitialized. Never throws.
+  // Returns false (and leaves `out` untouched) on any malformed input (including empty input
+  // and a table written by a different self shard). Never throws.
   static bool Restore(std::string_view data, SlotTable& out);
 
  private:
