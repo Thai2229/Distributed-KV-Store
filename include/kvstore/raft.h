@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -114,6 +115,11 @@ struct SnapshotHooks {
   // Optional. Called on the applier thread after an installed snapshot is durable and applied,
   // with its last included index.
   std::function<void(uint64_t)> installed;
+  // Optional, replaces take for compaction. Runs on the applier thread at last_applied and returns
+  // a serializer owning a point-in-time copy of the state machine; the serializer runs later on a
+  // snapshot thread (it may throw std::exception: the attempt is skipped like a throwing take).
+  // The applier only pays for the copy. Not used for InstallSnapshot, which still needs take.
+  std::function<std::function<std::string()>()> capture;
 };
 
 enum class Role : std::uint8_t { kFollower, kCandidate, kLeader };
@@ -178,8 +184,17 @@ class RaftNode {
   std::optional<uint64_t> TermAt(uint64_t index) const;
   std::vector<std::string> LogRecords() const;  // log WAL contents for the current log_
   // Applier thread only: snapshots at last_applied_, then drops the covered log prefix. Unlocks
-  // mutex_ around the hooks and file write.
+  // mutex_ around the hooks and file write. With hooks_.capture it only captures and hands the
+  // serializer to the snapshot thread.
   void TakeSnapshot(std::unique_lock<std::mutex>& lock);
+  bool SnapshotDue() const;  // caller holds mutex_
+  // Caller holds mutex_. Skip this attempt: the next one waits for another snapshot_threshold.
+  void NoteSnapshotFailure(uint64_t index, const std::exception& e);
+  // Caller holds mutex_. Drops the log prefix covered by the snapshot at index.
+  void CompactLog(uint64_t index, uint64_t term);
+  void SnapshotLoop();  // snapshot thread body
+  struct SnapshotJob;
+  void RunSnapshot(SnapshotJob& job);
   // Persists, then adopts. Caller holds mutex_.
   void SetTermAndVote(uint64_t term, int voted_for);
   void ResetDeadline();
@@ -190,6 +205,13 @@ class RaftNode {
   // Caller holds mutex_. Starts the peer's sender thread unless one runs or the backoff is active.
   void StartSnapshotSender(std::size_t peer, uint64_t term);
   void SendSnapshot(std::size_t peer, uint64_t term);  // sender thread body
+
+  struct SnapshotJob {
+    uint64_t index;
+    uint64_t term;
+    uint64_t generation;
+    std::function<std::string()> serialize;
+  };
 
   struct PendingInstall {
     uint64_t index;
@@ -213,6 +235,11 @@ class RaftNode {
   std::condition_variable install_cv_;  // HandleInstallSnapshot waiting for the applier
   std::thread ticker_;
   std::thread applier_;
+  std::thread snapshot_thread_;  // only started when hooks_.capture is set
+  std::condition_variable snapshot_cv_;
+  // Serializes writes of snap_path_ AND the state update that follows (snapshot thread versus
+  // InstallPending). Lock order: snapshot_file_mutex_ before mutex_.
+  std::mutex snapshot_file_mutex_;
   std::vector<std::thread> senders_;  // per peers_ position: InstallSnapshot transfers
   std::vector<bool> sending_;         // per peers_ position: a transfer is running
   std::vector<unsigned> snap_fails_;  // per peers_ position: consecutive failed transfers
@@ -240,6 +267,8 @@ class RaftNode {
   std::string incoming_buf_;
   std::optional<PendingInstall> pending_install_;  // handed to the applier
   bool install_active_ = false;                    // pending or being installed
+  std::optional<SnapshotJob> snapshot_job_;        // handed to the snapshot thread
+  uint64_t install_generation_ = 0;                // bumped by every installed InstallSnapshot
   uint64_t commit_index_ = 0;
   uint64_t last_applied_ = 0;
   uint64_t round_ = 0;                 // heartbeat rounds started
@@ -249,6 +278,7 @@ class RaftNode {
   std::chrono::steady_clock::time_point next_beat_;
   std::chrono::steady_clock::time_point last_round_start_;
   bool kick_ = false;
+  bool snapshot_busy_ = false;  // a background snapshot is queued or running
   bool stop_ = false;
 };
 
