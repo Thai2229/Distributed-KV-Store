@@ -94,10 +94,19 @@ struct KvClient::Impl {
         return result;
       } else if (resp.code() == v1::WRONG_SHARD) {
         Result result;
+        result.retried = retried;
+        result.wrong_shard = true;
+        result.owner_shard = resp.owner_shard();
+        result.owner_ver = resp.owner_ver();
         result.error = endpoint +
                        ": wrong shard: this node does not own the key; check that the client's "
                        "shard map matches the cluster";
         return result;
+      } else if (resp.code() == v1::MIGRATING) {
+        // Definite non-application: stay on this endpoint and wait for the move to finish.
+        last_error = endpoint + ": slot is migrating";
+        redirected = true;
+        sleep_first = true;
       } else if (resp.code() == v1::NOT_LEADER) {
         last_error = endpoint + ": not leader";
         const std::string& hint = resp.leader_address();
@@ -199,6 +208,25 @@ KvClient::Result KvClient::Delete(const std::string& key) {
         return stub.Delete(&ctx, request, &resp);
       },
       [](const v1::DeleteResponse& resp, Result& result) { result.existed = resp.existed(); });
+}
+
+KvClient::SlotMapInfo KvClient::GetSlotMap(const std::string& endpoint) {
+  SlotMapInfo info;
+  v1::GetSlotMapRequest request;
+  v1::GetSlotMapResponse resp;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + impl_->rpc_timeout);
+  grpc::Status status = impl_->Stub(endpoint)->GetSlotMap(&ctx, request, &resp);
+  if (!status.ok() || resp.code() != v1::OK || resp.slots_size() != 256) {
+    info.error = endpoint + ": no usable slot map";
+    return info;
+  }
+  info.ok = true;
+  for (const auto& slot : resp.slots()) {
+    info.owner.push_back(slot.owner());
+    info.ver.push_back(slot.ver());
+  }
+  return info;
 }
 
 KvClient::StatusInfo KvClient::Status(const std::string& endpoint) {

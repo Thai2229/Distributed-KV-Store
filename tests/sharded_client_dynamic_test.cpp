@@ -140,7 +140,9 @@ class DynamicClientTest : public ::testing::Test {
       }
     }
     auto map = ShardMap::Parse(spec);
-    ASSERT_TRUE(map.has_value()) << spec;
+    if (!map.has_value()) {
+      FAIL() << spec;
+    }
     map_ = std::make_unique<ShardMap>(std::move(map).value());
   }
   void TearDown() override {
@@ -451,6 +453,7 @@ TEST_F(DynamicClientTest, ManyThreadsRedirectAndShareTheCacheSafely) {
   Build(2, {{0}, {1}});
   ShardedClient client(*map_, 1000ms, 5000ms);
   std::vector<std::string> keys;
+  keys.reserve(6);
   for (int n = 0; n < 6; ++n) {
     keys.push_back(KeyOn(*map_, 0, n));
   }
@@ -464,6 +467,7 @@ TEST_F(DynamicClientTest, ManyThreadsRedirectAndShareTheCacheSafely) {
   constexpr int kOps = 60;
   std::atomic<int> failures{0};
   std::vector<std::thread> threads;
+  threads.reserve(kThreads);
   for (int t = 0; t < kThreads; ++t) {
     threads.emplace_back([&, t] {
       for (int i = 0; i < kOps; ++i) {
@@ -516,7 +520,9 @@ class RealMoveTest : public ::testing::Test {
           (id > 0 ? ";" : "") + std::to_string(id) + "=127.0.0.1:" + std::to_string(server.Port());
     }
     auto map = ShardMap::Parse(spec);
-    ASSERT_TRUE(map.has_value()) << spec;
+    if (!map.has_value()) {
+      FAIL() << spec;
+    }
     map_ = std::make_unique<ShardMap>(std::move(map).value());
     // Wait for SLOT_INIT on both: until then ops answer UNAVAILABLE.
     ShardedClient probe(*map_, 300ms, 10000ms);
@@ -527,6 +533,7 @@ class RealMoveTest : public ::testing::Test {
     servers_.clear();
     fs::remove_all(dir_);
   }
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (slot, peer, ver)
   static SlotCommand Cmd(SlotCommand::Kind kind, uint32_t slot, uint32_t peer, uint64_t ver) {
     SlotCommand cmd;
     cmd.kind = kind;
