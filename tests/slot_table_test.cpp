@@ -29,6 +29,7 @@ constexpr std::array<Kind, 8> kAllKinds = {
     Kind::kInit,        Kind::kExportBegin,  Kind::kExportAbort, Kind::kHandoff,
     Kind::kImportBegin, Kind::kImportCommit, Kind::kImportAbort, Kind::kPurge};
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (slot, peer, ver) test shorthand
 SlotCommand Cmd(Kind kind, uint32_t slot, uint32_t peer, uint64_t ver) {
   SlotCommand cmd;
   cmd.kind = kind;
@@ -207,7 +208,7 @@ struct Applicable {
   SlotState state;
   Kind kind;
   uint64_t ver;
-  bool uses_peer;  // peer must equal kOther (the table's counterpart) to apply
+  bool uses_peer;  // peer must differ from self (Handoff: equal the export target kOther)
 };
 
 const std::vector<Applicable>& ApplicableTable() {
@@ -244,7 +245,8 @@ TEST(SlotTable, EveryStateCommandPair) {
           bool expected = false;
           for (const Applicable& row : ApplicableTable()) {
             if (row.state == state && row.kind == kind && row.ver == ver) {
-              expected = !row.uses_peer || peer == kOther;
+              expected =
+                  !row.uses_peer || (peer != kSelf && (kind != Kind::kHandoff || peer == kOther));
             }
           }
           bool got = IsApplied(table, Cmd(kind, slot, peer, ver));
@@ -259,10 +261,10 @@ TEST(SlotTable, EveryStateCommandPair) {
       }
     }
   }
-  // 2 (ExportAbort/Handoff... counted per peer): non-peer kinds apply for 3 peers, peer kinds
-  // for 1. kOwned:1, kExporting: abort 3 + handoff 1, kHandedOff: 3, kNotOwned: 1, kImporting: 3
-  // + 3.
-  EXPECT_EQ(applied_total, 1 + 3 + 1 + 3 + 1 + 3 + 3);
+  // Peer-less kinds apply for all 3 peer values; Begin kinds for any peer but self (2); Handoff
+  // only for the export target (1). kOwned: 2, kExporting: abort 3 + handoff 1, kHandedOff: 3,
+  // kNotOwned: 2, kImporting: 3 + 3.
+  EXPECT_EQ(applied_total, 2 + 3 + 1 + 3 + 2 + 3 + 3);
   for (Kind kind : kAllKinds) {
     if (kind == Kind::kInit) {
       continue;
@@ -483,6 +485,20 @@ TEST(SlotTable, TwoReplicasApplyingTheSameLogAreByteIdentical) {
   EXPECT_FALSE(a.Serialize().empty());
 }
 
+bool SameTable(const SlotTable& a, const SlotTable& b) {
+  if (a.Initialized() != b.Initialized()) {
+    return false;
+  }
+  for (uint32_t slot = 0; slot < 256; ++slot) {
+    SlotInfo x = a.Info(slot);
+    SlotInfo y = b.Info(slot);
+    if (x.state != y.state || x.owner != y.owner || x.peer != y.peer || x.ver != y.ver) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // A random command stream, mostly well aimed at the current state so transitions really happen.
 SlotCommand RandomCommand(std::mt19937& rng, const SlotTable& table) {
   constexpr std::array<uint32_t, 7> kSlotsUsed = {0, 1, 2, 130, 255, 256, 1000};
@@ -511,10 +527,10 @@ TEST(SlotTable, RandomCommandFuzzKeepsInvariants) {
   int applied = 0;
   for (int i = 0; i < 100000; ++i) {
     SlotCommand cmd = RandomCommand(rng, table);
-    std::string before = table.Serialize();
+    SlotTable before = table;  // copy: Serialize's bitwise CRC is too slow for 100k steps
     ApplyResult result = table.Apply(cmd);
     if (result == ApplyResult::kIgnored) {
-      ASSERT_EQ(table.Serialize(), before) << i;
+      ASSERT_TRUE(SameTable(table, before)) << i;
     } else {
       ++applied;
     }
@@ -573,7 +589,9 @@ TEST(SlotCommandCodec, RoundTripsEveryKind) {
   for (const SlotCommand& cmd : SampleCommands()) {
     std::string bytes = Encode(cmd);
     auto decoded = DecodeSlotCommand(bytes);
-    ASSERT_TRUE(decoded.has_value());
+    if (!decoded.has_value()) {
+      FAIL() << "decode failed";
+    }
     ExpectSameCommand(*decoded, cmd);
     EXPECT_EQ(Encode(*decoded), bytes);
   }

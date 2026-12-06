@@ -51,8 +51,8 @@ std::string Encode(const SlotCommand& cmd);
 // Strict: any wrong tag/version/kind/length, or trailing bytes, gives nullopt. Never throws.
 std::optional<SlotCommand> DecodeSlotCommand(std::string_view data);
 
-enum class ApplyResult { kApplied, kIgnored };
-enum class ServeResult { kServe, kWrongShard, kMigrating, kUninitialized };
+enum class ApplyResult : uint8_t { kApplied, kIgnored };
+enum class ServeResult : uint8_t { kServe, kWrongShard, kMigrating, kUninitialized };
 
 // Deterministic per-shard slot ownership state machine. Not thread safe; no I/O.
 class SlotTable {
