@@ -1,10 +1,11 @@
 #include <gtest/gtest.h>
-#include <stdlib.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -297,13 +298,21 @@ TEST_F(ReshardClusterTest, ACrashedCoordinatorIsResumedAfterEveryStep) {
 
 TEST_F(ReshardClusterTest, AdminTrafficNeverGoesThroughAnHttpProxy) {
   StartShards(2);
-  setenv("http_proxy", "http://127.0.0.1:1", 1);
-  setenv("https_proxy", "http://127.0.0.1:1", 1);
-  setenv("grpc_proxy", "http://127.0.0.1:1", 1);
+  int proxy_port = 0;
+  int proxy_fd = ListenLocal(proxy_port);  // never accepts: a connection would sit in its backlog
+  std::string proxy = "http://127.0.0.1:" + std::to_string(proxy_port);
+  setenv("http_proxy", proxy.c_str(), 1);
+  setenv("https_proxy", proxy.c_str(), 1);
+  setenv("grpc_proxy", proxy.c_str(), 1);
+  setenv("no_proxy", "", 1);
   auto result = Run(Mode::kMove, {5}, 0, 1);
-  unsetenv("http_proxy");
-  unsetenv("https_proxy");
-  unsetenv("grpc_proxy");
+  for (const char* name : {"http_proxy", "https_proxy", "grpc_proxy", "no_proxy"}) {
+    unsetenv(name);
+  }
+  pollfd pending{proxy_fd, POLLIN, 0};
+  int connections = poll(&pending, 1, 0);
+  close(proxy_fd);
+  EXPECT_EQ(connections, 0) << "a connection reached the proxy";
   EXPECT_TRUE(result.ok) << result.error;
 }
 

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -724,8 +725,10 @@ TEST_F(ReshardTest, AReplicaOfAnotherShardIsNotBelievedAndNothingIsSent) {
             fake_->Addr(real, 2);
   }
   auto map = kvstore::ShardMap::Parse(spec);
-  ASSERT_TRUE(map.has_value());
-  Resharder resharder(*map, *fake_, config_);
+  if (!map.has_value()) {
+    FAIL() << "bad spec";
+  }
+  Resharder resharder(map.value(), *fake_, config_);
   auto result = resharder.Run(Mode::kMove, {kSlot}, 0, 1);
   EXPECT_FALSE(result.ok);
   EXPECT_TRUE(fake_->log.empty());
@@ -748,8 +751,9 @@ class ReshardHostileSourceTest : public ReshardTest {
 TEST_F(ReshardHostileSourceTest, ASourceThatNeverEndsThePagesHitsThePageCap) {
   config_.max_pages = 20;
   fake_->tamper_scan = [n = 0](kvstore::v1::ScanSlotResponse& page) mutable {
-    char cursor[16];
-    snprintf(cursor, sizeof(cursor), "z%08d", ++n);
+    std::array<char, 16> buffer{};
+    snprintf(buffer.data(), buffer.size(), "z%08d", ++n);
+    std::string cursor = buffer.data();
     page.clear_entries();
     auto* entry = page.add_entries();
     entry->set_key(cursor);
@@ -762,8 +766,9 @@ TEST_F(ReshardHostileSourceTest, ASourceThatNeverEndsThePagesHitsThePageCap) {
 
 TEST_F(ReshardHostileSourceTest, EmptyPagesThatAreNotTheLastHitTheirOwnCap) {
   fake_->tamper_scan = [n = 0](kvstore::v1::ScanSlotResponse& page) mutable {
-    char cursor[16];
-    snprintf(cursor, sizeof(cursor), "z%08d", ++n);
+    std::array<char, 16> buffer{};
+    snprintf(buffer.data(), buffer.size(), "z%08d", ++n);
+    std::string cursor = buffer.data();
     page.clear_entries();
     page.set_done(false);
     page.set_next_cursor(cursor);

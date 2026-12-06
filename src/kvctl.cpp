@@ -22,7 +22,7 @@ constexpr const char* kUsage =
     "       bench [--threads N] [--ops N] [--value-size N] [--read-ratio R]\n"
     "       kvctl --shards SPEC --admin-token-file PATH [--timeout-ms N] reshard --slots "
     "A[-B][,..] "
-    "--from S --to T [--resume | --abort]\n";
+    "--from S --to T [--resume | --abort] [--deadline-s N]\n";
 
 int Usage(const std::string& message) {
   std::cerr << "kvctl: " << message << "\n" << kUsage;
@@ -197,6 +197,8 @@ int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& tok
   bool have_to = false;
   bool resume = false;
   bool abort = false;
+  int deadline_s = 3600;
+  bool have_deadline = false;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& flag = args[i];
     if (flag == "--resume" && !resume) {
@@ -217,6 +219,10 @@ int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& tok
     }
     if (flag == "--from" && !have_from && Parse<uint32_t>(value, 0, 63, from)) {
       have_from = true;
+      continue;
+    }
+    if (flag == "--deadline-s" && !have_deadline && Parse<int>(value, 1, 86400, deadline_s)) {
+      have_deadline = true;
       continue;
     }
     if (flag == "--to" && !have_to && Parse<uint32_t>(value, 0, 63, to)) {
@@ -243,6 +249,7 @@ int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& tok
   }
   kvstore::GrpcAdminClient admin(*token, timeout * 5);  // a command waits for its Raft apply
   kvstore::ReshardConfig config;
+  config.deadline = std::chrono::seconds(deadline_s);
   config.progress = [](const std::string& line) { std::cout << line << "\n" << std::flush; };
   kvstore::Resharder resharder(shard_map, admin, config);
   auto mode = kvstore::Resharder::Mode::kMove;
@@ -255,6 +262,9 @@ int RunReshardCommand(const kvstore::ShardMap& shard_map, const std::string& tok
   auto result = resharder.Run(mode, slots, from, to);
   if (!result.ok) {
     std::cerr << "kvctl: reshard: " << result.error << "\n";
+    if (!result.note.empty()) {
+      std::cerr << "kvctl: reshard: " << result.note << "\n";
+    }
     return 1;
   }
   return 0;
@@ -333,7 +343,12 @@ int main(int argc, char** argv) {
     if (!shard_map.has_value()) {
       return Usage("reshard needs --shards (not --endpoints)");
     }
-    return RunReshardCommand(*shard_map, admin_token_file, rest, timeout);
+    try {
+      return RunReshardCommand(*shard_map, admin_token_file, rest, timeout);
+    } catch (const std::exception& error) {
+      std::cerr << "kvctl: reshard: unexpected error: " << error.what() << "\n";
+      return 1;
+    }
   }
   if (shard_map.has_value()) {
     kvstore::ShardedClient client(*shard_map, timeout, timeout * 5);

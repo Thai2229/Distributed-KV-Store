@@ -3,6 +3,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -24,7 +25,10 @@ struct GrpcAdminClient::Impl {
     std::lock_guard lock(mutex);
     auto& channel = channels[endpoint];
     if (channel == nullptr) {
-      channel = grpc::CreateChannel(endpoint, grpc::InsecureChannelCredentials());
+      // Never through http(s)_proxy: the token and the slot data must go straight to the node.
+      grpc::ChannelArguments args;
+      args.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
+      channel = grpc::CreateCustomChannel(endpoint, grpc::InsecureChannelCredentials(), args);
     }
     return channel;
   }
@@ -107,9 +111,34 @@ v1::GetSlotMapResponse GrpcAdminClient::GetSlotMap(const std::string& endpoint) 
 namespace {
 
 // Failure of one move that the coordinator reports; the message is shown to the operator.
+enum class Note : uint8_t { kNone, kRolledBack, kUnknown, kForward };
+
 struct MoveError : std::runtime_error {
-  using std::runtime_error::runtime_error;
+  explicit MoveError(const std::string& message, Note note_in = Note::kNone)
+      : std::runtime_error(message), note(note_in) {}
+  Note note;
 };
+
+// The server caps vers at this; a larger one in a reply is a lie or a bug.
+constexpr uint64_t kMaxVer = uint64_t{1} << 40;
+// The source may make a gap of at most this many vers be consumed by catch-up.
+constexpr uint64_t kMaxCatchUp = 8;
+constexpr int kMaxEmptyPages = 8;
+// ScanSlot pages may exceed page_bytes by one entry: a key plus a value plus framing.
+constexpr uint64_t kPageSlack = (uint64_t{1} << 20) + 2048;
+
+std::string NoteText(Note note) {
+  switch (note) {
+    case Note::kRolledBack:
+      return "rolled back cleanly: both shards serve the slot as before";
+    case Note::kUnknown:
+      return "state unknown: check both shards, then run kvctl reshard --resume (or --abort)";
+    case Note::kForward:
+      return "past the point of no return: run kvctl reshard --resume";
+    default:
+      return "";
+  }
+}
 
 bool Is(const v1::SlotEntry& entry, v1::SlotStateCode state, uint64_t ver) {
   return entry.state() == state && entry.ver() == ver;
@@ -150,7 +179,11 @@ class Mover {
  public:
   Mover(const ShardMap& map, AdminClient& client, const ReshardConfig& config,
         std::map<uint32_t, std::string>& leader)
-      : map_(map), client_(client), config_(config), leader_(leader) {}
+      : map_(map),
+        client_(client),
+        config_(config),
+        leader_(leader),
+        start_(std::chrono::steady_clock::now()) {}
 
   void MoveSlot(Resharder::Mode mode, uint32_t slot, uint32_t from, uint32_t to) {
     if (mode == Resharder::Mode::kAbort) {
@@ -205,10 +238,7 @@ class Mover {
           throw MoveError(InProgress(slot));
         }
         Log(slot, "resuming after the handoff (ver " + std::to_string(s.ver()) + ")");
-        if (t.state() == v1::SLOT_IMPORTING) {
-          Verify(slot, from, to, s.ver() - 1);
-        }
-        RollForward(slot, from, to, s.ver());
+        Finish(slot, from, to, s.ver(), t.state() == v1::SLOT_IMPORTING);
         return true;
       case v1::SLOT_EXPORTING:
         return StepExporting(resume, slot, from, to, s, t);
@@ -274,6 +304,11 @@ class Mover {
     // A target that consumed vers in aborts the source never saw (the source was not yet exporting)
     // is ahead: the source consumes the same vers with a short EXPORT_BEGIN + EXPORT_ABORT, which
     // freezes writes to the slot only for that moment.
+    if (t.ver() > s.ver() && t.ver() - s.ver() > kMaxCatchUp) {
+      throw MoveError(Shard(to) + " is at ver " + std::to_string(t.ver()) + ", more than " +
+                      std::to_string(kMaxCatchUp) + " ahead of " + Shard(from) + " (ver " +
+                      std::to_string(s.ver()) + "); refusing to catch up, check the tables");
+    }
     for (uint64_t ver = s.ver(); ver < t.ver(); ++ver) {
       Log(slot, "catching up the source's ver " + std::to_string(ver) + " to the target's");
       Seen begin = Admin(from, v1::SLOT_CMD_EXPORT_BEGIN, slot, to, ver + 1);
@@ -302,6 +337,7 @@ class Mover {
     int redirects = 0;
     auto backoff = config_.backoff_min;
     for (int attempt = 0; attempt < config_.max_attempts; ++attempt) {
+      CheckDeadline();
       if (target.empty()) {
         target = endpoints[next % endpoints.size()];
         ++next;
@@ -338,11 +374,16 @@ class Mover {
     std::optional<v1::SlotEntry> best;
     for (const std::string& endpoint : map_.Endpoints(shard)) {
       v1::GetSlotMapResponse response = client_.GetSlotMap(endpoint);
-      if (response.code() != v1::OK || !response.initialized() ||
+      // A replica that answers for another shard (the --shards spec and --shard-id disagree) or
+      // reports an impossible ver is not believed.
+      if (response.code() != v1::OK || !response.initialized() || response.shard_id() != shard ||
           response.slots_size() != static_cast<int>(kSlots)) {
         continue;
       }
       const v1::SlotEntry& entry = response.slots(static_cast<int>(slot));
+      if (entry.ver() > kMaxVer) {
+        continue;
+      }
       if (!best.has_value() || Ahead(entry, *best)) {
         best = entry;
       }
@@ -394,6 +435,9 @@ class Mover {
                         std::to_string(static_cast<int>(response.code())) +
                         "; a wrong admin token also shows up like this)");
       }
+      if (response.slot_state().ver() > kMaxVer) {
+        throw MoveError(Shard(shard) + " reported an impossible ver");
+      }
       seen.reply = true;
       seen.known = true;
       seen.entry = response.slot_state();
@@ -423,11 +467,35 @@ class Mover {
       Handoff(slot, from, to, p);
     } catch (const MoveError& error) {
       Log(slot, std::string("failed before the handoff: ") + error.what());
-      if (!Rollback(slot, from, to, p, error.what())) {
-        throw MoveError(std::string(error.what()) + " (rolled back, both shards serve as before)");
+      bool handed_off = false;
+      try {
+        handed_off = Rollback(slot, from, to, p, error.what());
+      } catch (const MoveError& rollback_error) {
+        throw MoveError(
+            std::string(error.what()) + "; and the rollback failed: " + rollback_error.what(),
+            Note::kUnknown);
       }
+      if (!handed_off) {
+        throw MoveError(std::string(error.what()) + " (rolled back, both shards serve as before)",
+                        Note::kRolledBack);
+      }
+      Finish(slot, from, to, p, true);
+      return;
     }
-    RollForward(slot, from, to, p);
+    Finish(slot, from, to, p, false);
+  }
+
+  // Past the point of no return: optionally re-check the copy while the target still imports (the
+  // source's data cannot change any more), then commit and purge. Failures are reported as such.
+  void Finish(uint32_t slot, uint32_t from, uint32_t to, uint64_t p, bool verify) {
+    try {
+      if (verify) {
+        Verify(slot, from, to, p - 1);
+      }
+      RollForward(slot, from, to, p);
+    } catch (const MoveError& error) {
+      throw MoveError(error.what(), Note::kForward);
+    }
   }
 
   void ImportBegin(uint32_t slot, uint32_t from, uint32_t to, uint64_t p) {
@@ -453,8 +521,12 @@ class Mover {
     constexpr int kBatch = 1024;
     std::string cursor;
     uint64_t copied = 0;
+    uint64_t pages = 0;
+    uint64_t bytes = 0;
+    int empty_pages = 0;
     bool done = false;
     while (!done) {
+      CheckDeadline();
       v1::ScanSlotRequest scan;
       scan.set_slot(slot);
       scan.set_cursor(cursor);
@@ -465,6 +537,27 @@ class Mover {
           page.code() != v1::OK || !Is(page.slot_state(), v1::SLOT_EXPORTING, p - 1)) {
         throw MoveError("ScanSlot on " + Shard(from) +
                         " failed or the slot is no longer exporting");
+      }
+      uint64_t page_size = 0;
+      for (const v1::KeyValue& entry : page.entries()) {
+        page_size += entry.key().size() + entry.value().size();
+      }
+      if (page_size > config_.page_bytes + kPageSlack) {
+        throw MoveError("ScanSlot returned a page larger than requested (" +
+                        std::to_string(page_size) + " bytes)");
+      }
+      bytes += page_size;
+      if (++pages > config_.max_pages || bytes > config_.max_bytes) {
+        throw MoveError("the copy exceeds its limits (more than " +
+                        std::to_string(config_.max_pages) + " pages or " +
+                        std::to_string(config_.max_bytes) + " bytes)");
+      }
+      if (page.entries_size() == 0 && !page.done()) {
+        if (++empty_pages > kMaxEmptyPages) {
+          throw MoveError("ScanSlot keeps returning empty pages that are not the last");
+        }
+      } else {
+        empty_pages = 0;
       }
       for (int begin = 0; begin < page.entries_size(); begin += kBatch) {
         v1::ImportBatchRequest batch;
@@ -552,6 +645,7 @@ class Mover {
   // log position, and no later command of attempt p can apply (abort consumed p, or BEGIN was
   // never logged before this entry). Returns true if the source is handed off at p.
   bool AbortSource(uint32_t slot, uint32_t from, uint32_t to, uint64_t p) {
+    InRollback guard(in_rollback_);
     for (int round = 0; round < 2; ++round) {
       Seen seen = Admin(from, v1::SLOT_CMD_EXPORT_ABORT, slot, 0, p);
       if (seen.known && Is(seen.entry, v1::SLOT_HANDED_OFF, p) && seen.entry.peer() == to) {
@@ -572,6 +666,7 @@ class Mover {
   }
 
   void AbortTarget(uint32_t slot, uint32_t to, uint64_t p) {
+    InRollback guard(in_rollback_);
     for (int round = 0; round < 2; ++round) {
       Seen seen = Admin(to, v1::SLOT_CMD_IMPORT_ABORT, slot, 0, p);
       if (seen.known && seen.entry.state() == v1::SLOT_OWNED) {
@@ -651,10 +746,26 @@ class Mover {
     Log(slot, "aborted, " + Shard(from) + " serves the slot again");
   }
 
+  // Rollback traffic is exempt from the deadline: it is what a deadline falls back to.
+  struct InRollback {
+    explicit InRollback(bool& flag) : flag_(flag) { flag_ = true; }
+    ~InRollback() { flag_ = false; }
+    InRollback(const InRollback&) = delete;
+    InRollback& operator=(const InRollback&) = delete;
+    bool& flag_;
+  };
+  void CheckDeadline() const {
+    if (!in_rollback_ && std::chrono::steady_clock::now() - start_ > config_.deadline) {
+      throw MoveError("deadline exceeded");
+    }
+  }
+
   const ShardMap& map_;
   AdminClient& client_;
   const ReshardConfig& config_;
   std::map<uint32_t, std::string>& leader_;
+  std::chrono::steady_clock::time_point start_;
+  bool in_rollback_ = false;
 };
 
 }  // namespace
@@ -677,7 +788,11 @@ Resharder::Result Resharder::Run(Mode mode, const std::vector<uint32_t>& slots, 
     try {
       mover.MoveSlot(mode, slot, from, to);
     } catch (const MoveError& error) {
-      return Result{false, "slot " + std::to_string(slot) + ": " + error.what(), ""};
+      return Result{false, "slot " + std::to_string(slot) + ": " + error.what(),
+                    NoteText(error.note)};
+    } catch (const std::exception& error) {
+      return Result{false, "slot " + std::to_string(slot) + ": unexpected error: " + error.what(),
+                    NoteText(Note::kUnknown)};
     }
   }
   return Result{true, "", ""};
