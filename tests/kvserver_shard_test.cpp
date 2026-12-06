@@ -305,9 +305,15 @@ TEST_F(KvServerShardTest, ThreeNodeShardReplicatesOwnKeysAndRejectsOthersEverywh
   uint64_t last = cluster.Raft(leader).LastLogIndex();
   for (int i = 0; i < 3; ++i) {
     std::string addr = cluster.Address(i);
-    EXPECT_EQ(PutCode(addr, foreign, "v"), kWrongShard) << "node " << i;
-    EXPECT_EQ(GetCode(addr, foreign), kWrongShard) << "node " << i;
-    EXPECT_EQ(DeleteCode(addr, foreign), kWrongShard) << "node " << i;
+    // Only the leader answers from its slot table; a follower that knows the leader redirects.
+    int want = kWrongShard;
+    if (i != leader) {
+      ASSERT_TRUE(WaitFor([&] { return cluster.Raft(i).LeaderId().has_value(); }));
+      want = v1::NOT_LEADER;
+    }
+    EXPECT_EQ(PutCode(addr, foreign, "v"), want) << "node " << i;
+    EXPECT_EQ(GetCode(addr, foreign), want) << "node " << i;
+    EXPECT_EQ(DeleteCode(addr, foreign), want) << "node " << i;
   }
   EXPECT_EQ(cluster.Raft(leader).LastLogIndex(), last);
 }

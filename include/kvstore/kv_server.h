@@ -7,9 +7,12 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "kvstore/kv_store.h"
 #include "kvstore/raft.h"
+#include "kvstore/slot_table.h"
 
 namespace kvstore {
 
@@ -19,6 +22,12 @@ inline constexpr std::size_t kMaxAppendEntries = 1024;  // entries per AppendEnt
 inline constexpr std::size_t kMaxCommandBytes = kMaxValueBytes + kMaxKeyBytes + 64;
 constexpr std::size_t kMaxConcurrentClientRequests = 32;  // Put/Delete/Get in flight
 
+// How a shard seeds its slot table (SLOT_INIT) the first time it has a leader. kEven: slot s
+// belongs to shard ShardOfSlot(s, shard_count) (the static ShardMap assignment). kNone: this shard
+// owns no slot (a new, empty shard that slots are moved to); the other shards are recorded with the
+// even assignment as owner hint. kNone needs shard_count > 1.
+enum class InitialSlots : uint8_t { kEven, kNone };
+
 struct ServerConfig {
   int id;
   std::string listen_address;
@@ -27,10 +36,13 @@ struct ServerConfig {
   RaftConfig raft = {};
   uint32_t shard_id = 0;     // this node's cluster owns the slots of this shard
   uint32_t shard_count = 1;  // 1..64; 1 means unsharded
+  InitialSlots initial_slots = InitialSlots::kEven;
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
   // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
   std::function<void()> snapshot_test_gate = {};
+  // Test seam: called by Put/Delete after the slot check and before the entry is proposed.
+  std::function<void()> submit_test_gate = {};
 };
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore
@@ -62,15 +74,21 @@ struct ServerConfig {
 //  - Put/Get/Delete beyond kMaxConcurrentClientRequests in flight fail fast with UNAVAILABLE.
 //  - Invalid input (key empty or > kMaxKeyBytes, value > kMaxValueBytes) is INVALID_ARGUMENT
 //    before touching Raft.
-//  - Sharding (static): with shard_count > 1, a Put/Get/Delete whose key's slot belongs to another
-//    shard is answered WRONG_SHARD (no leader hint) by leaders and followers alike, after admission
-//    control and input validation and before Raft (so a wrong-shard request may get UNAVAILABLE
-//    under overload). The client's shard map disagrees with the cluster: do not retry. Ownership is
-//    enforced on the client path only; Raft entries from peers are trusted. Every member of one
-//    Raft group must use the same shard_id: a mismatch is a config error that is NOT detected. The
-//    shard map is static (no resharding). Shard flags are not persisted: restarting a data dir with
-//    a different --shard-id or --shard-count is accepted silently, and keys the node no longer owns
-//    stay in its log and snapshot and are unreachable (WRONG_SHARD).
+//  - Sharding: each shard keeps a replicated slot table (slot_table.h) in its state machine. Its
+//    SlotCommand entries are applied in log order next to the key-value entries. The leader
+//    proposes SLOT_INIT (seeded by shard_id, shard_count, initial_slots) the first time it sees an
+//    uninitialized table; the default kEven assignment equals the static ShardMap, so existing
+//    clients keep working. A Put/Delete entry applies only if its slot is owned (Serves(write)) at
+//    its log position, otherwise every replica skips it and the waiting client gets WRONG_SHARD
+//    (with owner_shard/owner_ver) or MIGRATING, never OK. A Get checks the table after ReadIndex:
+//    OWNED and EXPORTING slots are served, HANDED_OFF/NOT_OWNED give WRONG_SHARD, IMPORTING gives
+//    MIGRATING. Followers answer WRONG_SHARD/MIGRATING from their local table before Raft (not
+//    authoritative). Until SLOT_INIT is applied (also after restoring a legacy snapshot) ownership
+//    is decided by the seed assignment at ver 1. Every member of one Raft group must use the same
+//    shard_id and initial_slots (not detected); restoring a snapshot written by another shard_id
+//    refuses to start. Raft entries from peers are trusted. GetSlotMap reads one replica's table
+//    without ReadIndex. Nothing but the SlotCommand log entries changes the table: there is no
+//    admin RPC yet.
 class KvServer {
  public:
   explicit KvServer(ServerConfig config);
@@ -83,6 +101,13 @@ class KvServer {
   void Stop();  // graceful
   int Port() const;
   RaftNode& Raft();
+
+  // TEST ONLY. Proposes a SlotCommand through Raft (leader only) and waits until this node has
+  // applied it. Returns its log index, or nullopt if this node is not the leader or the wait timed
+  // out. The result of applying (applied or ignored) is not reported: read the table back.
+  std::optional<uint64_t> ProposeSlotCommandForTest(const SlotCommand& cmd);
+  // TEST ONLY. The local state machine's key-value store, for comparing replicas.
+  const KvStore& StoreForTest() const;
 
  private:
   struct Impl;
