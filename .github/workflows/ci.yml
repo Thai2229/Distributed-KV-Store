@@ -32,6 +32,8 @@ jobs:
         run: docker build -t kvstore .
       - name: Compose config
         run: docker compose config -q
+      - name: Sharded compose config
+        run: docker compose -f docker-compose.sharded.yml config -q
   python:
     runs-on: ubuntu-24.04
     steps:

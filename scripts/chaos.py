@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash, snapshot catch-up."""
+"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash, snapshot catch-up, 2 shards."""
 import argparse
 import re
 import shutil
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from itertools import count
 from pathlib import Path
 
 LINE = re.compile(r"^(\S+) node=(\d+) role=(\w+) term=(\d+) leader=(\S+)")
@@ -23,6 +24,22 @@ def check(name: str, ok: bool, extra: str = "") -> bool:
     return ok
 
 
+def slot_of(key: str) -> int:
+    # Must match SlotOf in include/kvstore/shard_map.h: FNV-1a 64 over the key bytes, mod 256.
+    h = 0xCBF29CE484222325
+    for b in key.encode():
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h % 256
+
+
+def shard_of(key: str, n: int = 2) -> int:
+    return ((slot_of(key) + 1) * n - 1) // 256  # shard i owns slots [i*256/n, (i+1)*256/n)
+
+
+def key_for(shard: int, prefix: str) -> str:
+    return next(k for k in (f"{prefix}{i}" for i in count()) if shard_of(k) == shard)
+
+
 def free_ports(n: int) -> list[int]:
     socks = [socket.socket() for _ in range(n)]
     for s in socks:
@@ -34,8 +51,8 @@ def free_ports(n: int) -> list[int]:
 
 
 class Cluster:
-    def __init__(self, build: Path, root: Path, snapshot_threshold: int = 0) -> None:
-        self.build, self.root, self.snap_at = build, root, snapshot_threshold
+    def __init__(self, build: Path, root: Path, snapshot_threshold: int = 0, shard: int = -1) -> None:
+        self.build, self.root, self.snap_at, self.shard = build, root, snapshot_threshold, shard
         self.ports = dict(zip((1, 2, 3), free_ports(3)))
 
     def ep(self, *ids: int) -> str:
@@ -45,18 +62,23 @@ class Cluster:
         peers = ",".join(f"{j}=127.0.0.1:{p}" for j, p in self.ports.items() if j != i)
         log = open(self.root / f"node{i}.log", "ab")
         extra = ["--snapshot-threshold", str(self.snap_at)] if self.snap_at else []
-        procs[i] = subprocess.Popen(
+        if self.shard >= 0:
+            extra += ["--shard-id", str(self.shard), "--shard-count", "2"]
+        procs[self.pk(i)] = subprocess.Popen(
             [str(self.build / "kvserver"), "--id", str(i), "--listen", f"127.0.0.1:{self.ports[i]}",
              "--data-dir", str(self.root / f"data{i}"), "--peers", peers, *extra],
             stdout=log, stderr=log)
 
-    def kill(self, i: int) -> None:
-        procs[i].send_signal(signal.SIGKILL)
-        procs[i].wait()
+    def pk(self, i: int) -> int:
+        return i + 10 * max(self.shard, 0)  # procs key, unique across shards
 
-    def ctl(self, eps: str, *args: str) -> tuple[int, str]:
+    def kill(self, i: int) -> None:
+        procs[self.pk(i)].send_signal(signal.SIGKILL)
+        procs[self.pk(i)].wait()
+
+    def ctl(self, eps: str, *args: str, flag: str = "--endpoints") -> tuple[int, str]:
         try:
-            r = subprocess.run([str(self.build / "kvctl"), "--endpoints", eps, "--timeout-ms", "2000", *args],
+            r = subprocess.run([str(self.build / "kvctl"), flag, eps, "--timeout-ms", "2000", *args],
                                capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
             return 3, ""
@@ -85,8 +107,8 @@ class Cluster:
             time.sleep(0.3)
         return fn()
 
-    def readable(self, eps: str, expect: dict[str, str]) -> bool:
-        return all(self.ctl(eps, "get", k) == (0, v) for k, v in expect.items())
+    def readable(self, eps: str, expect: dict[str, str], flag: str = "--endpoints") -> bool:
+        return all(self.ctl(eps, "get", k, flag=flag) == (0, v) for k, v in expect.items())
 
 
 def run(c: Cluster, n: int) -> None:
@@ -168,11 +190,67 @@ def snapshot_phase(c: Cluster, n: int) -> None:
           and c.ctl(c.ep(), "get", "snap-final") == (0, "v"))
 
 
+def sharded_phase(build: Path, root: Path, n: int) -> None:
+    """2 shards x 3 nodes: routing, WRONG_SHARD, shard 0 leader kill, full restart."""
+    cl = [Cluster(build, root / f"s{s}", shard=s) for s in (0, 1)]
+    for c in cl:
+        c.root.mkdir()
+        for i in c.ports:
+            c.start(i)
+    spec = ";".join(f"{s}={c.ep()}" for s, c in enumerate(cl))
+
+    def sput(k: str, v: str) -> bool:
+        return cl[0].ctl(spec, "put", k, v, flag="--shards")[0] == 0
+
+    def all_leaders() -> bool:
+        return all(c.wait(15, lambda c=c: c.leader(c.ep())) for c in cl)
+
+    if not check("10a both shards elected a leader", all_leaders()):
+        return
+    data = {f"sh-{i}": f"value-{i}" for i in range(n - 4)}
+    ok = all(sput(k, v) for k, v in data.items())
+    if not check(f"10b wrote {len(data)} keys via --shards", ok):
+        return
+    per = [sum(shard_of(k) == s for k in data) for s in (0, 1)]
+    check("10c keys landed on both shards", min(per) > 0, f"({per})")
+    check("10d all keys read back via --shards", cl[0].readable(spec, data, "--shards"))
+
+    other = next(k for k in data if shard_of(k) == 1)
+    rc, _ = cl[0].ctl(cl[0].ep(), "get", other)
+    check("11 shard 0 nodes reject a shard 1 key (exit 1)", rc == 1, f"(rc {rc})")
+
+    lead = cl[0].leader(cl[0].ep())
+    cl[0].kill(lead)
+    alive = [i for i in cl[0].ports if i != lead]
+    k1, k0 = key_for(1, "during-"), key_for(0, "after-")
+    data[k1] = "v"
+    check("12a shard 1 accepts a write during shard 0 re-election", sput(k1, "v"))
+    new = cl[0].wait(10, lambda: cl[0].leader(cl[0].ep(*alive), exclude=lead))
+    check("12b shard 0 elects a new leader", bool(new), f"(killed {lead}, new {new})")
+    data[k0] = "v"
+    check("12c shard 0 accepts writes again", cl[0].wait(10, lambda: sput(k0, "v")))
+
+    cl[0].start(lead)
+    check("13 killed shard 0 node answers status again",
+          cl[0].wait(10, lambda: any(r[0] == lead for r in cl[0].status(cl[0].ep(lead)))))
+
+    for c in cl:
+        for i in c.ports:
+            c.kill(i)
+    for c in cl:
+        for i in c.ports:
+            c.start(i)
+    check("14a both shards elect a leader after full restart", all_leaders())
+    check("14b all keys durable after full crash", cl[0].wait(20, lambda: cl[0].readable(spec, data, "--shards")))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-dir", type=Path, required=True, help="dir containing kvserver and kvctl")
     ap.add_argument("--keys", type=int, default=50)
     a = ap.parse_args()
+    # Vectors from shard_map.h; a mismatch means this helper drifted from the C++ hash.
+    assert [slot_of(k) for k in ("greeting", "foo", "a", "")] == [246, 119, 140, 37], "FNV-1a vectors diverged"
     for b in ("kvserver", "kvctl"):
         if not (a.build_dir / b).is_file():
             ap.error(f"{a.build_dir / b} not found")
@@ -182,6 +260,8 @@ def main() -> int:
         run(Cluster(build, root), a.keys)
         (root / "snap").mkdir()
         snapshot_phase(Cluster(build, root / "snap", 20), 200)
+        (root / "sharded").mkdir()
+        sharded_phase(build, root / "sharded", 100)
     except KeyboardInterrupt:
         check("interrupted", False)
     except Exception as e:  # fail loudly but still clean up

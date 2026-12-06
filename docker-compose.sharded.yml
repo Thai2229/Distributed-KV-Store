@@ -1,0 +1,51 @@
+# Development setup only: two shards of three nodes each (see README, Sharding). Same
+# caveats as docker-compose.yml: no TLS or authentication, host ports bound to 127.0.0.1.
+# Node ids only need to be unique inside one shard. Do not run it next to docker-compose.yml
+# (both use host ports 50051 to 50053).
+x-node: &node
+  build: .
+  image: kvstore
+  networks: [kv]
+
+services:
+  kv-s0-1:
+    <<: *node
+    command: ["--id", "1", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "0", "--shard-count", "2", "--peers", "2=kv-s0-2:50051,3=kv-s0-3:50051"]
+    ports: ["127.0.0.1:50051:50051"]
+    volumes: ["kv-s0-1-data:/data"]
+  kv-s0-2:
+    <<: *node
+    command: ["--id", "2", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "0", "--shard-count", "2", "--peers", "1=kv-s0-1:50051,3=kv-s0-3:50051"]
+    ports: ["127.0.0.1:50052:50051"]
+    volumes: ["kv-s0-2-data:/data"]
+  kv-s0-3:
+    <<: *node
+    command: ["--id", "3", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "0", "--shard-count", "2", "--peers", "1=kv-s0-1:50051,2=kv-s0-2:50051"]
+    ports: ["127.0.0.1:50053:50051"]
+    volumes: ["kv-s0-3-data:/data"]
+  kv-s1-1:
+    <<: *node
+    command: ["--id", "1", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "1", "--shard-count", "2", "--peers", "2=kv-s1-2:50051,3=kv-s1-3:50051"]
+    ports: ["127.0.0.1:50061:50051"]
+    volumes: ["kv-s1-1-data:/data"]
+  kv-s1-2:
+    <<: *node
+    command: ["--id", "2", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "1", "--shard-count", "2", "--peers", "1=kv-s1-1:50051,3=kv-s1-3:50051"]
+    ports: ["127.0.0.1:50062:50051"]
+    volumes: ["kv-s1-2-data:/data"]
+  kv-s1-3:
+    <<: *node
+    command: ["--id", "3", "--listen", "0.0.0.0:50051", "--data-dir", "/data", "--shard-id", "1", "--shard-count", "2", "--peers", "1=kv-s1-1:50051,2=kv-s1-2:50051"]
+    ports: ["127.0.0.1:50063:50051"]
+    volumes: ["kv-s1-3-data:/data"]
+
+networks:
+  kv:
+
+volumes:
+  kv-s0-1-data:
+  kv-s0-2-data:
+  kv-s0-3-data:
+  kv-s1-1-data:
+  kv-s1-2-data:
+  kv-s1-3-data:
