@@ -78,6 +78,8 @@ enum Code {
   UNAVAILABLE = 4;
   WRONG_SHARD = 5;
   MIGRATING = 6;
+  // AdminService only: the slot's state does not allow the request (see slot_state in the reply).
+  BAD_SLOT_STATE = 7;
 }
 
 message PutRequest {
@@ -153,6 +155,8 @@ message Metrics {
   uint64 delete_latency_sum_us = 28;
   uint64 delete_latency_count = 29;
   uint64 client_migrating = 30;  // MIGRATING replies (slot being moved)
+  uint64 admin_calls_ok = 31;      // authenticated AdminService calls answered with code OK
+  uint64 admin_calls_denied = 32;  // AdminService calls refused for a missing/wrong/unset token
 }
 
 message StatusResponse {
@@ -204,4 +208,99 @@ service KvService {
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc GetSlotMap(GetSlotMapRequest) returns (GetSlotMapResponse);
+}
+
+// Numbering matches kvstore::SlotCommand::Kind minus 1 (SLOT_INIT is not an admin command).
+enum SlotCommandKind {
+  SLOT_CMD_UNSPECIFIED = 0;
+  SLOT_CMD_EXPORT_BEGIN = 1;
+  SLOT_CMD_EXPORT_ABORT = 2;
+  SLOT_CMD_HANDOFF = 3;
+  SLOT_CMD_IMPORT_BEGIN = 4;
+  SLOT_CMD_IMPORT_COMMIT = 5;
+  SLOT_CMD_IMPORT_ABORT = 6;
+  SLOT_CMD_PURGE = 7;
+}
+
+message KeyValue {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// peer: the other shard (EXPORT_BEGIN, HANDOFF, IMPORT_BEGIN), must be 0 for the other kinds.
+message SlotAdminRequest {
+  SlotCommandKind kind = 1;
+  uint32 slot = 2;
+  uint32 peer = 3;
+  uint64 ver = 4;
+}
+
+// Leader only. The command is proposed through Raft and the reply is given once this node has
+// applied it. applied is false if apply ignored it (state/ver did not match its predecessor);
+// slot_state is the slot as of that log position either way.
+message SlotAdminResponse {
+  Code code = 1;
+  string leader_address = 2;  // NOT_LEADER hint
+  bool applied = 3;
+  SlotEntry slot_state = 4;
+}
+
+// cursor: last key of the previous page, empty for the first. max_bytes: 1..262144 of key+value
+// bytes; a page may exceed it by one entry.
+message ScanSlotRequest {
+  uint32 slot = 1;
+  bytes cursor = 2;
+  uint32 max_bytes = 3;
+}
+
+// Leader only, linearizable. BAD_SLOT_STATE unless the slot is EXPORTING or HANDED_OFF here.
+// A page is cut so that an ImportBatch of exactly its entries fits the Raft command limit (at least
+// one entry; done is false when it was cut).
+message ScanSlotResponse {
+  Code code = 1;
+  string leader_address = 2;
+  repeated KeyValue entries = 3;
+  bool done = 4;
+  bytes next_cursor = 5;
+  SlotEntry slot_state = 6;
+}
+
+message SlotChecksumRequest {
+  uint32 slot = 1;
+}
+
+// Leader only, linearizable. BAD_SLOT_STATE unless the slot is EXPORTING, HANDED_OFF or IMPORTING.
+message SlotChecksumResponse {
+  Code code = 1;
+  string leader_address = 2;
+  uint64 count = 3;
+  uint32 crc = 4;
+  SlotEntry slot_state = 5;
+}
+
+// ver is the pending ver of the move (the ver of IMPORT_BEGIN). 1..1024 entries, each key within
+// the slot and within the normal key/value limits, whole entry at most 1 MiB + 1088 bytes.
+message ImportBatchRequest {
+  uint32 slot = 1;
+  uint64 ver = 2;
+  repeated KeyValue entries = 3;
+}
+
+// Leader only. BAD_SLOT_STATE (nothing proposed) if the leader's table is not IMPORTING that slot at
+// ver - 1 now; applied is false if the entry was ignored at its log position.
+message ImportBatchResponse {
+  Code code = 1;
+  string leader_address = 2;
+  bool applied = 3;
+  SlotEntry slot_state = 4;
+}
+
+// Needs the token from --admin-token-file in gRPC metadata `x-admin-token` (sent in clear without
+// TLS). Refused with PERMISSION_DENIED if the token is missing, wrong or not configured, and with
+// UNAVAILABLE beyond 8 calls in flight.
+service AdminService {
+  rpc SlotAdmin(SlotAdminRequest) returns (SlotAdminResponse);
+  rpc ScanSlot(ScanSlotRequest) returns (ScanSlotResponse);
+  rpc SlotChecksum(SlotChecksumRequest) returns (SlotChecksumResponse);
+  rpc ImportBatch(ImportBatchRequest) returns (ImportBatchResponse);
 }

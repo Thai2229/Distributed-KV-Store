@@ -21,6 +21,9 @@ inline constexpr std::size_t kMaxValueBytes = std::size_t{1024} * 1024;
 inline constexpr std::size_t kMaxAppendEntries = 1024;  // entries per AppendEntries
 inline constexpr std::size_t kMaxCommandBytes = kMaxValueBytes + kMaxKeyBytes + 64;
 constexpr std::size_t kMaxConcurrentClientRequests = 32;  // Put/Delete/Get in flight
+constexpr std::size_t kMaxConcurrentAdminRequests = 8;    // AdminService calls in flight
+inline constexpr std::size_t kMaxScanPageBytes = std::size_t{256} * 1024;
+inline constexpr std::size_t kMaxImportBatchEntries = 1024;
 
 // How a shard seeds its slot table (SLOT_INIT) the first time it has a leader. kEven: slot s
 // belongs to shard ShardOfSlot(s, shard_count) (the static ShardMap assignment). kNone: this shard
@@ -37,12 +40,16 @@ struct ServerConfig {
   uint32_t shard_id = 0;     // this node's cluster owns the slots of this shard
   uint32_t shard_count = 1;  // 1..64; 1 means unsharded
   InitialSlots initial_slots = InitialSlots::kEven;
+  // Token for AdminService (gRPC metadata x-admin-token). Empty: every admin RPC is refused.
+  std::string admin_token = {};
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
   // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
   std::function<void()> snapshot_test_gate = {};
   // Test seam: called by Put/Delete after the slot check and before the entry is proposed.
   std::function<void()> submit_test_gate = {};
+  // Test seam: called by every admin RPC after authentication and admission, before it runs.
+  std::function<void()> admin_test_gate = {};
 };
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore
@@ -87,8 +94,19 @@ struct ServerConfig {
 //    is decided by the seed assignment at ver 1. Every member of one Raft group must use the same
 //    shard_id and initial_slots (not detected); restoring a snapshot written by another shard_id
 //    refuses to start. Raft entries from peers are trusted. GetSlotMap reads one replica's table
-//    without ReadIndex. Nothing but the SlotCommand log entries changes the table: there is no
-//    admin RPC yet.
+//    without ReadIndex. Nothing but log entries changes the table (SlotCommand, applied in order).
+//  - Admin (AdminService, same port): SlotAdmin proposes one SlotCommand and answers once this node
+//    applied it (leader only, NOT_LEADER otherwise); ScanSlot and SlotChecksum are leader reads
+//    after ReadIndex, allowed while the slot is EXPORTING or HANDED_OFF (checksum also while
+//    IMPORTING); ImportBatch proposes an IMPORT_DATA entry (slot, ver, key/value pairs, at most
+//    1024 pairs and kMaxCommandBytes) that applies only while the slot is IMPORTING at that ver,
+//    and is otherwise ignored on every replica. An applied IMPORT_ABORT deletes the slot's keys.
+//    Every call needs the token from ServerConfig::admin_token in gRPC metadata `x-admin-token`;
+//    with no token configured all are refused (PERMISSION_DENIED). The listener has no TLS, so the
+//    token and the data pages travel in clear: use a trusted network. At most
+//    kMaxConcurrentAdminRequests admin calls run at once (UNAVAILABLE beyond). One shard cannot see
+//    another's table: only the coordinator can make sure IMPORT_COMMIT follows the source's
+//    HANDOFF.
 class KvServer {
  public:
   explicit KvServer(ServerConfig config);
