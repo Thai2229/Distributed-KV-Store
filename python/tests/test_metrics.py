@@ -115,11 +115,11 @@ def test_cli_metrics_exit_codes(start: Any, capsys: Any) -> None:  # noqa: F811
     assert "no endpoint reachable" in captured.err
 
 
-def test_cli_status_output_is_unchanged(start: Any, capsys: Any) -> None:  # noqa: F811
+def test_cli_status_output_has_no_metrics(start: Any, capsys: Any) -> None:  # noqa: F811
     _, addr = start()
     assert main(["--endpoints", addr, "--timeout-ms", "300", "status"]) == 0
     out = capsys.readouterr().out
-    assert out == f"{addr} node=7 role=leader term=3 leader=7 commit=0 last_log=0\n"
+    assert out == f"{addr} node=7 role=leader term=3 leader=7 commit=0 last_log=0 shard=0/1\n"
 
 
 def test_cli_metrics_takes_no_arguments() -> None:
