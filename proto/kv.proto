@@ -254,6 +254,8 @@ message ScanSlotRequest {
 }
 
 // Leader only, linearizable. BAD_SLOT_STATE unless the slot is EXPORTING or HANDED_OFF here.
+// A page is cut so that an ImportBatch of exactly its entries fits the Raft command limit (at least
+// one entry; done is false when it was cut).
 message ScanSlotResponse {
   Code code = 1;
   string leader_address = 2;

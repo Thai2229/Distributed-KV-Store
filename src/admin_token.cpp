@@ -1,33 +1,53 @@
 #include "kvstore/admin_token.h"
 
-#include <fstream>
-#include <iterator>
-#include <system_error>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
 
 namespace kvstore {
 
+namespace {
+constexpr std::size_t kMaxTokenFileBytes = 1024;
+}  // namespace
+
 std::optional<std::string> LoadAdminToken(const std::filesystem::path& path, std::string& error) {
-  namespace fs = std::filesystem;
-  std::error_code ec;
-  fs::file_status status = fs::status(path, ec);
-  if (ec || !fs::is_regular_file(status)) {
-    error = "cannot use " + path.string() + ": not a readable regular file";
+  // One fd for every check and the read, so the file cannot be swapped in between. O_NOFOLLOW
+  // refuses a symlink as the last component.
+  int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    error =
+        "cannot open " + path.string() + ": " + std::strerror(errno) + " (a symlink is refused)";
     return std::nullopt;
   }
-  if ((status.permissions() & fs::perms::others_all) != fs::perms::none) {
-    error = path.string() + " is accessible by others: chmod o-rwx (0600 or 0640)";
+  struct stat info {};
+  if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+    close(fd);
+    error = path.string() + " is not a regular file";
     return std::nullopt;
   }
-  if (fs::file_size(path, ec) > 4 * kMaxAdminTokenBytes || ec) {
-    error = path.string() + " is too large for a token";
+  if ((info.st_uid != geteuid() && info.st_uid != 0) || (info.st_mode & 0027) != 0) {
+    close(fd);
+    error = path.string() +
+            " must be owned by the server's user or root, not writable by its group and not "
+            "accessible by others (use mode 0400 or 0440)";
     return std::nullopt;
   }
-  std::ifstream in(path, std::ios::binary);
-  std::string token(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>{});
-  if (!in.eof() && in.fail()) {
-    error = "cannot read " + path.string();
+  std::string token(kMaxTokenFileBytes + 1, '\0');
+  ssize_t got = 0;
+  std::size_t total = 0;
+  while (total < token.size() && (got = read(fd, token.data() + total, token.size() - total)) > 0) {
+    total += static_cast<std::size_t>(got);
+  }
+  close(fd);
+  if (got < 0 || total > kMaxTokenFileBytes) {
+    error = "cannot read " + path.string() + " or it is larger than " +
+            std::to_string(kMaxTokenFileBytes) + " bytes";
     return std::nullopt;
   }
+  token.resize(total);
   while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) {
     token.pop_back();
   }
