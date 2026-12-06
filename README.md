@@ -59,6 +59,8 @@ kvctl --shards "$S" get greeting
 kvctl --shards "$S" status
 ```
 
+`docker-compose.sharded.yml` runs the same layout (services `kv-s0-1` to `kv-s0-3` and `kv-s1-1` to `kv-s1-3`, node ids 1 to 3 inside each shard). Start it with `docker compose -f docker-compose.sharded.yml up --build`. Host ports are 50051 to 50053 for shard 0 and 50061 to 50063 for shard 1, so it cannot run next to `docker-compose.yml`. From the host, use the `S` value above. Inside the network, use `--shards "0=kv-s0-1:50051,kv-s0-2:50051,kv-s0-3:50051;1=kv-s1-1:50051,kv-s1-2:50051,kv-s1-3:50051"`. The file is only checked with `docker compose config` in CI; it was not started in a container here.
+
 `--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD, and the client fails at once with a "wrong shard" error instead of retrying. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
 
 Limits:
@@ -85,7 +87,7 @@ ops=2000 errors=0 seconds=1.10665 ops_per_sec=1807.25 p50_us=4053.09 p99_us=8332
 
 Every write waits for an fsync on a majority, so this is bounded by disk latency. Treat it as a rough figure.
 
-`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart.
+`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart. A third phase runs 2 shards of 3 nodes, writes about 100 keys through `--shards`, checks that a shard 0 node rejects a shard 1 key, kills shard 0's leader while checking that shard 1 still takes writes, and then restarts all six nodes and checks every key.
 
 ## Known limits
 
