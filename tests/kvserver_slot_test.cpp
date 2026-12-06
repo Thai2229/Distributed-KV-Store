@@ -74,6 +74,7 @@ Reply Put(const std::string& addr, const std::string& key, const std::string& va
   return reply;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (addr, key)
 Reply Get(const std::string& addr, const std::string& key) {
   grpc::ClientContext ctx;
   v1::GetRequest request;
@@ -90,6 +91,7 @@ Reply Get(const std::string& addr, const std::string& key) {
   return reply;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (addr, key)
 Reply Delete(const std::string& addr, const std::string& key) {
   grpc::ClientContext ctx;
   v1::DeleteRequest request;
@@ -104,27 +106,29 @@ Reply Delete(const std::string& addr, const std::string& key) {
   return reply;
 }
 
-std::optional<v1::GetSlotMapResponse> SlotMap(const std::string& addr) {
+// code is UNAVAILABLE if the RPC itself failed.
+v1::GetSlotMapResponse SlotMap(const std::string& addr) {
   grpc::ClientContext ctx;
   v1::GetSlotMapResponse response;
   if (!StubFor(addr)->GetSlotMap(&Deadline(ctx), v1::GetSlotMapRequest(), &response).ok()) {
-    return std::nullopt;
+    response.Clear();
+    response.set_code(v1::UNAVAILABLE);
   }
   return response;
 }
 
 bool Initialized(const std::string& addr) {
   auto map = SlotMap(addr);
-  return map.has_value() && map->initialized();
+  return map.code() == v1::OK && map.initialized();
 }
 
 // The whole table of one replica as bytes ("" if unreachable), for equality checks.
 std::string MapBytes(const std::string& addr) {
   auto map = SlotMap(addr);
-  if (!map.has_value()) {
+  if (map.code() != v1::OK) {
     return "";
   }
-  return map->SerializeAsString();
+  return map.SerializeAsString();
 }
 
 uint32_t ShardOfKey(const std::string& key, uint32_t count) {
@@ -145,6 +149,7 @@ std::string KeyFor(uint32_t shard, uint32_t count, int nth = 0) {
   return "";
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (slot, peer, ver)
 SlotCommand Cmd(SlotCommand::Kind kind, uint32_t slot, uint32_t peer, uint64_t ver) {
   SlotCommand cmd;
   cmd.kind = kind;
@@ -217,11 +222,11 @@ TEST_F(KvServerSlotTest, EvenInitIsReplicatedToEveryReplicaAndMatchesTheStaticAs
   std::string first = MapBytes(cluster.Address(0));
   for (int i = 0; i < 3; ++i) {
     auto map = SlotMap(cluster.Address(i));
-    ASSERT_TRUE(map.has_value());
-    EXPECT_EQ(map->shard_id(), kShard1);
-    ASSERT_EQ(map->slots_size(), 256);
+    ASSERT_EQ(map.code(), v1::OK);
+    EXPECT_EQ(map.shard_id(), kShard1);
+    ASSERT_EQ(map.slots_size(), 256);
     for (uint32_t slot = 0; slot < 256; ++slot) {
-      const v1::SlotEntry& entry = map->slots(static_cast<int>(slot));
+      const v1::SlotEntry& entry = map.slots(static_cast<int>(slot));
       uint32_t want = kvstore::ShardOfSlot(slot, 3);
       EXPECT_EQ(entry.owner(), want) << "slot " << slot;
       EXPECT_EQ(entry.ver(), 1U);
@@ -231,7 +236,7 @@ TEST_F(KvServerSlotTest, EvenInitIsReplicatedToEveryReplicaAndMatchesTheStaticAs
         EXPECT_EQ(entry.state(), v1::SLOT_NOT_OWNED);
       }
     }
-    EXPECT_EQ(map->SerializeAsString(), first) << "replica " << i;
+    EXPECT_EQ(map.SerializeAsString(), first) << "replica " << i;
   }
 }
 
@@ -245,8 +250,8 @@ TEST_F(KvServerSlotTest, InitialSlotsNoneOwnsNothingAndAnswersWrongShardWithAHin
   for (int i = 0; i < 3; ++i) {
     ASSERT_TRUE(WaitFor([&] { return Initialized(cluster.Address(i)); })) << "replica " << i;
     auto map = SlotMap(cluster.Address(i));
-    ASSERT_TRUE(map.has_value());
-    for (const v1::SlotEntry& entry : map->slots()) {
+    ASSERT_EQ(map.code(), v1::OK);
+    for (const v1::SlotEntry& entry : map.slots()) {
       EXPECT_EQ(entry.state(), v1::SLOT_NOT_OWNED);
       EXPECT_NE(entry.owner(), 2U);
       EXPECT_EQ(entry.ver(), 1U);
@@ -279,16 +284,16 @@ TEST_F(KvServerSlotTest, GetSlotMapReportsStatesOwnersAndVersionsOfALocalReplica
   ASSERT_TRUE(server->ProposeSlotCommandForTest(Cmd(SlotCommand::kExportBegin, mine, 1, 2)));
   ASSERT_TRUE(server->ProposeSlotCommandForTest(Cmd(SlotCommand::kImportBegin, theirs, 1, 3)));
   auto map = SlotMap(addr);
-  ASSERT_TRUE(map.has_value());
-  EXPECT_EQ(map->code(), v1::OK);
-  EXPECT_TRUE(map->initialized());
-  ASSERT_EQ(map->slots_size(), 256);
-  const v1::SlotEntry& exporting = map->slots(static_cast<int>(mine));
+  ASSERT_EQ(map.code(), v1::OK);
+  EXPECT_EQ(map.code(), v1::OK);
+  EXPECT_TRUE(map.initialized());
+  ASSERT_EQ(map.slots_size(), 256);
+  const v1::SlotEntry& exporting = map.slots(static_cast<int>(mine));
   EXPECT_EQ(exporting.state(), v1::SLOT_EXPORTING);
   EXPECT_EQ(exporting.owner(), kShard0);
   EXPECT_EQ(exporting.peer(), kShard1);
   EXPECT_EQ(exporting.ver(), 1U);  // pending ver is ver + 1
-  const v1::SlotEntry& importing = map->slots(static_cast<int>(theirs));
+  const v1::SlotEntry& importing = map.slots(static_cast<int>(theirs));
   EXPECT_EQ(importing.state(), v1::SLOT_IMPORTING);
   EXPECT_EQ(importing.owner(), kShard1);
   EXPECT_EQ(importing.ver(), 2U);  // ImportBegin(ver 3) raises the recorded ver to 2
@@ -321,9 +326,7 @@ TEST_F(KvServerSlotTest, ReadsAreServedWhileExportingAndRefusedOnceHandedOff) {
   EXPECT_EQ(put.owner_shard, kShard1);
   EXPECT_EQ(put.owner_ver, 2U);
   // The data stays for a rollback until PURGE.
-  auto kept = server->StoreForTest().Get(key);
-  ASSERT_TRUE(kept.has_value());
-  EXPECT_EQ(*kept, "v1");
+  EXPECT_EQ(server->StoreForTest().Get(key).value_or("<missing>"), "v1");
   // Other slots are unaffected.
   std::string other = KeyFor(kShard0, 2, 1);
   ASSERT_NE(kvstore::SlotOf(other), slot);
@@ -418,7 +421,7 @@ TEST_F(KvServerSlotTest, APutCommittedAfterTheHandoffIsSkippedAndTheClientGetsWr
   EXPECT_EQ(late.code, v1::WRONG_SHARD);
   EXPECT_EQ(late.owner_shard, kShard1);
   EXPECT_EQ(late.owner_ver, 2U);
-  EXPECT_EQ(*server->StoreForTest().Get(key), "before");
+  EXPECT_EQ(server->StoreForTest().Get(key).value_or("<missing>"), "before");
 }
 
 TEST_F(KvServerSlotTest, APutCommittedAfterExportBeginIsSkippedAndTheClientGetsMigrating) {
@@ -437,7 +440,7 @@ TEST_F(KvServerSlotTest, APutCommittedAfterExportBeginIsSkippedAndTheClientGetsM
     gate.Release();
   }
   EXPECT_EQ(late.code, v1::MIGRATING);
-  EXPECT_EQ(*server->StoreForTest().Get(key), "before");
+  EXPECT_EQ(server->StoreForTest().Get(key).value_or("<missing>"), "before");
 }
 
 TEST_F(KvServerSlotTest, ThreeReplicasApplyTheSameLogIdentically) {
@@ -487,9 +490,8 @@ TEST_F(KvServerSlotTest, ThreeReplicasApplyTheSameLogIdentically) {
     ASSERT_TRUE(WaitFor([&] { return MapBytes(cluster.Address(i)) == table; })) << "replica " << i;
     EXPECT_EQ(cluster.Server(i).StoreForTest().Serialize(), store) << "replica " << i;
     EXPECT_FALSE(cluster.Server(i).StoreForTest().Get(a).has_value()) << "replica " << i;
-    auto kept = cluster.Server(i).StoreForTest().Get(b);
-    ASSERT_TRUE(kept.has_value());
-    EXPECT_EQ(*kept, "b2");
+    EXPECT_EQ(cluster.Server(i).StoreForTest().Get(b).value_or("<missing>"), "b2")
+        << "replica " << i;
   }
 }
 
@@ -520,9 +522,9 @@ TEST_F(KvServerSlotTest, TableSurvivesALeaderChange) {
   ASSERT_TRUE(
       cluster.Server(next).ProposeSlotCommandForTest(Cmd(SlotCommand::kExportAbort, slot, 1, 2)));
   auto map = SlotMap(cluster.Address(next));
-  ASSERT_TRUE(map.has_value());
-  EXPECT_EQ(map->slots(static_cast<int>(slot)).state(), v1::SLOT_OWNED);
-  EXPECT_EQ(map->slots(static_cast<int>(slot)).ver(), 2U);
+  ASSERT_EQ(map.code(), v1::OK);
+  EXPECT_EQ(map.slots(static_cast<int>(slot)).state(), v1::SLOT_OWNED);
+  EXPECT_EQ(map.slots(static_cast<int>(slot)).ver(), 2U);
 }
 
 TEST_F(KvServerSlotTest, TableSurvivesARestartFromTheWal) {
@@ -609,9 +611,9 @@ TEST_F(KvServerSlotTest, TableReachesALaggingFollowerThroughInstallSnapshot) {
   EXPECT_TRUE(WaitFor(
       [&] { return MapBytes(cluster.Address(lagging)) == MapBytes(cluster.Address(leader)); }));
   auto map = SlotMap(cluster.Address(lagging));
-  ASSERT_TRUE(map.has_value());
-  EXPECT_EQ(map->slots(static_cast<int>(slot)).state(), v1::SLOT_EXPORTING);
-  EXPECT_EQ(map->slots(static_cast<int>(other_slot)).state(), v1::SLOT_IMPORTING);
+  ASSERT_EQ(map.code(), v1::OK);
+  EXPECT_EQ(map.slots(static_cast<int>(slot)).state(), v1::SLOT_EXPORTING);
+  EXPECT_EQ(map.slots(static_cast<int>(other_slot)).state(), v1::SLOT_IMPORTING);
 }
 
 // ---- snapshot payload compatibility ----
@@ -657,9 +659,9 @@ TEST_F(KvServerSlotTest, ALegacySnapshotPayloadRestoresIntoAnUninitializedTableT
   ASSERT_TRUE(InstallRaw(cluster.Address(leader), term + 1, first + 1, index, legacy.Serialize()));
   ASSERT_TRUE(WaitFor([&] { return cluster.Raft(leader).SnapshotIndex() == index; }));
   auto map = SlotMap(cluster.Address(leader));
-  ASSERT_TRUE(map.has_value());
-  EXPECT_FALSE(map->initialized()) << "legacy payload carries no table";
-  EXPECT_EQ(map->slots_size(), 0);
+  ASSERT_EQ(map.code(), v1::OK);
+  EXPECT_FALSE(map.initialized()) << "legacy payload carries no table";
+  EXPECT_EQ(map.slots_size(), 0);
 
   cluster.Start(first);
   ASSERT_TRUE(WaitFor([&] { return cluster.Leader() >= 0; }, 30s));
@@ -685,7 +687,9 @@ TEST_F(KvServerSlotTest, ACorruptTableInASnapshotPayloadIsRefusedAndStateKept) {
   fs::path snap_path = dir_ / std::to_string(leader) / "raft_state.snap";
   ASSERT_TRUE(WaitFor([&] { return cluster.Raft(leader).SnapshotIndex() > 0; }));
   std::optional<kvstore::SnapshotFile> snap = kvstore::ReadSnapshotFile(snap_path);
-  ASSERT_TRUE(snap.has_value());
+  if (!snap.has_value()) {
+    FAIL() << "no snapshot file";
+  }
   ASSERT_GT(snap->data.size(), 100U);
   std::string bad = snap->data;
   bad[20] = static_cast<char>(bad[20] ^ 0x5A);  // inside the slot table section

@@ -16,7 +16,8 @@ int Fail(const std::string& message) {
       << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]"
          " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]"
          " [--shard-id N (0..63, must be < --shard-count, default 0)"
-         " --shard-count N (1..64, default 1)]\n";
+         " --shard-count N (1..64, default 1)]"
+         " [--initial-slots even|none (default even; none needs --shard-count > 1)]\n";
   return 2;
 }
 
@@ -62,6 +63,7 @@ int main(int argc, char** argv) {
   int snapshot_threshold = 10000;
   int shard_id = 0;
   int shard_count = 1;
+  std::string initial_slots = "even";
   std::set<std::string> seen;
   for (int i = 1; i < argc; i += 2) {
     std::string flag = argv[i];
@@ -81,6 +83,10 @@ int main(int argc, char** argv) {
     if (flag == "--shard-count" && ParseInt(value, 1, 64, shard_count)) {
       continue;
     }
+    if (flag == "--initial-slots" && (value == "even" || value == "none")) {
+      initial_slots = value;
+      continue;
+    }
     if (flag == "--listen" && ValidAddress(value, 0)) {
       config.listen_address = value;
     } else if (flag == "--data-dir" && !value.empty()) {
@@ -98,6 +104,12 @@ int main(int argc, char** argv) {
 
   if (shard_id >= shard_count) {
     return Fail("--shard-id must be less than --shard-count");
+  }
+  if (initial_slots == "none" && shard_count < 2) {
+    return Fail("--initial-slots none needs --shard-count > 1");
+  }
+  if (initial_slots == "none") {
+    config.initial_slots = kvstore::InitialSlots::kNone;
   }
   config.shard_id = static_cast<uint32_t>(shard_id);
   config.shard_count = static_cast<uint32_t>(shard_count);
