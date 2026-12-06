@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "kvstore/shard_map.h"
 #include "kvstore/snapshot_file.h"
 
 namespace kvstore {
@@ -30,6 +32,8 @@ struct SlotDigest {
 
 class KvStore {
  public:
+  using Slots = std::array<std::unordered_map<std::string, std::string>, kSlots>;
+
   void Put(std::string key, std::string value);
   std::optional<std::string> Get(const std::string& key) const;
   // Returns true if the key existed.
@@ -59,8 +63,9 @@ class KvStore {
   std::size_t DeleteSlot(std::uint32_t slot);
 
  private:
+  std::size_t SizeLocked() const;
   mutable std::shared_mutex mutex_;
-  std::unordered_map<std::string, std::string> map_;
+  Slots slots_;
   std::uint64_t approx_bytes_ = 0;
 };
 

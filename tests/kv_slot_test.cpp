@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@ std::string U32(std::uint32_t v) {
   return s;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): count then seed, test helper
 std::map<std::string, std::string> RandomData(std::size_t n, std::uint32_t seed) {
   std::mt19937 rng(seed);
   std::map<std::string, std::string> data;
@@ -148,6 +150,7 @@ TEST(KvSlot, PagingOneEntryPerPageAndRoundTrip) {
   }
   EXPECT_GE(pages, 5);
   std::vector<std::string> want;
+  want.reserve(expected.size());
   for (const auto& kv : expected) {
     want.push_back(kv.first);
   }
@@ -303,14 +306,14 @@ TEST(KvSlot, SerializeIsByteIdenticalToPreSlotFormat) {
   store.Put("\xff\xfe", "hi");
   store.Put("zed", "");
   // Produced by the pre-slot (single unordered_map) implementation.
-  static const char kGolden[] =
+  const std::string_view kGolden =
       "\x05\x00\x00\x00\x00\x00\x00\x00"
       "\x03\x00\x00\x00\x61\x00\x62\x03\x00\x00\x00\x6e\x75\x6c"
       "\x05\x00\x00\x00\x61\x70\x70\x6c\x65\x03\x00\x00\x00\x72\x65\x64"
       "\x06\x00\x00\x00\x62\x61\x6e\x61\x6e\x61\x06\x00\x00\x00\x79\x65\x6c\x6c\x6f\x77"
       "\x03\x00\x00\x00\x7a\x65\x64\x00\x00\x00\x00"
       "\x02\x00\x00\x00\xff\xfe\x02\x00\x00\x00\x68\x69";
-  const std::string golden(kGolden, sizeof(kGolden) - 1);
+  const std::string golden(kGolden.data(), 81);
   ASSERT_EQ(golden.size(), 81U);
   EXPECT_EQ(store.Serialize(), golden);
   EXPECT_EQ(store.Capture()(), golden);
@@ -341,9 +344,10 @@ TEST(KvSlot, ConcurrentReadersWithWriter) {
   std::atomic<bool> stop{false};
   std::atomic<int> bad{0};
   std::vector<std::thread> readers;
+  readers.reserve(3);
   for (int t = 0; t < 3; ++t) {
     readers.emplace_back([&store, &stop, &bad, t] {
-      std::uint32_t slot = static_cast<std::uint32_t>(t);
+      auto slot = static_cast<std::uint32_t>(t);
       while (!stop.load()) {
         auto entries = ScanAll(store, slot, 16);
         for (std::size_t i = 1; i < entries.size(); ++i) {
