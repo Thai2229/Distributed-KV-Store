@@ -240,6 +240,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Put(grpc::ServerContext*, const v1::PutRequest* request,
                    v1::PutResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes ||
         request->value().size() > kMaxValueBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
@@ -248,10 +252,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     if (WrongShard(request->key())) {
       response->set_code(v1::WRONG_SHARD);
       return grpc::Status::OK;
-    }
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     std::string leader;
     bool existed = false;
@@ -262,6 +262,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
                       v1::DeleteResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
@@ -269,10 +273,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     if (WrongShard(request->key())) {
       response->set_code(v1::WRONG_SHARD);
       return grpc::Status::OK;
-    }
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     std::string leader;
     bool existed = false;
@@ -284,6 +284,10 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
                    v1::GetResponse* response) override {
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
+    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
@@ -291,10 +295,6 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     if (WrongShard(request->key())) {
       response->set_code(v1::WRONG_SHARD);
       return grpc::Status::OK;
-    }
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     auto deadline = Clock::now() + config.request_timeout;
     while (!stopped) {

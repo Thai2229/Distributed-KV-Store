@@ -31,7 +31,7 @@ namespace {
 
 constexpr int kOk = 0;
 constexpr int kInvalidArgument = 3;
-constexpr int kWrongShard = 5;  // proto Code WRONG_SHARD (not yet generated: raw value)
+constexpr int kWrongShard = v1::WRONG_SHARD;
 constexpr int kRpcFailed = -1;
 
 // Shard that owns `key` when the keyspace is split into `count` shards.
@@ -117,20 +117,6 @@ struct ShardStatus {
   uint32_t shard_count = 99999;
 };
 
-// Reads StatusResponse.shard_id / shard_count when the proto has them; otherwise fails clearly.
-template <class Response>
-void ReadShardFields(const Response& response, ShardStatus& out) {
-  if constexpr (requires {
-                  response.shard_id();
-                  response.shard_count();
-                }) {
-    out.shard_id = response.shard_id();
-    out.shard_count = response.shard_count();
-  } else {
-    ADD_FAILURE() << "StatusResponse has no shard_id/shard_count fields yet";
-  }
-}
-
 ShardStatus StatusOf(const std::string& addr) {
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() + 10s);
@@ -138,7 +124,8 @@ ShardStatus StatusOf(const std::string& addr) {
   ShardStatus out;
   out.ok = StubFor(addr)->Status(&ctx, v1::StatusRequest(), &response).ok();
   if (out.ok) {
-    ReadShardFields(response, out);
+    out.shard_id = response.shard_id();
+    out.shard_count = response.shard_count();
   }
   return out;
 }
@@ -154,11 +141,13 @@ class KvServerShardTest : public ::testing::Test {
   void TearDown() override { fs::remove_all(dir_); }
 
   // Single-node server for shard `id` of `count`, started and leading.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): test helper, (id, count)
   std::unique_ptr<kvstore::KvServer> StartSingle(uint32_t id, uint32_t count,
                                                  const std::string& name) {
     kvstore::ServerConfig config{1, "127.0.0.1:0", {}, dir_ / name};
     config.raft = {20ms, 40ms, 10ms};
-    SetShard(config, id, count);
+    config.shard_id = id;
+    config.shard_count = count;
     auto server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
     EXPECT_TRUE(WaitFor([&] { return server->Raft().GetRole() == kvstore::Role::kLeader; }));
@@ -197,6 +186,8 @@ TEST_F(KvServerShardTest, WrongShardKeysAreRejectedWithoutTouchingTheLog) {
     EXPECT_EQ(GetCode(addr, key), kWrongShard) << key;
     EXPECT_EQ(DeleteCode(addr, key), kWrongShard) << key;
   }
+  // Put/Delete answering WRONG_SHARD without a log entry shows the check precedes Raft. For Get
+  // only the returned code pins the ordering: a Get never appends to the log anyway.
   EXPECT_EQ(server->Raft().LastLogIndex(), last);
   EXPECT_EQ(server->Raft().CommitIndex(), commit);
 
@@ -233,35 +224,40 @@ TEST_F(KvServerShardTest, InputIsValidatedBeforeTheShardCheck) {
   EXPECT_EQ(PutCode(addr, KeyFor(1, 3), big_value), kInvalidArgument);
 }
 
-TEST_F(KvServerShardTest, WrongShardRepliesDoNotLeakAdmissionSlots) {
-  auto server = StartSingle(0, 3, "admission");
-  std::string addr = AddrOf(*server);
+// Admission control runs before the shard check, so with the cap held a wrong-shard call gets
+// UNAVAILABLE (never blocks), and once the held calls finish wrong-shard replies are WRONG_SHARD
+// again (their slots were released). The cap is held by Gets on a leader that lost its quorum,
+// which block until request_timeout; NOT_LEADER would end that early and fail the wait below.
+TEST_F(KvServerShardTest, AdmissionCapAppliesBeforeTheShardCheckAndSlotsAreReleased) {
+  Cluster cluster(3, dir_);
+  cluster.shard_id = 0;
+  cluster.shard_count = 3;
+  cluster.request_timeout = 3000ms;
+  cluster.StartAll();
+  int leader = cluster.WaitLeader();
+  ASSERT_GE(leader, 0);
+  cluster.Stop((leader + 1) % 3);
+  cluster.Stop((leader + 2) % 3);
+  std::string addr = cluster.Address(leader);
+  std::string own = KeyFor(0, 3);
   std::string wrong = KeyFor(2, 3);
-  std::atomic<int> unexpected{0};
-  std::vector<std::thread> threads;
-  threads.reserve(8);
-  for (int t = 0; t < 8; ++t) {
-    threads.emplace_back([&, t] {
-      for (int i = 0; i < 13; ++i) {
-        int code = kOk;
-        if ((t + i) % 3 == 0) {
-          code = PutCode(addr, wrong, "v");
-        } else if ((t + i) % 3 == 1) {
-          code = GetCode(addr, wrong);
-        } else {
-          code = DeleteCode(addr, wrong);
-        }
-        if (code != kWrongShard) {
-          ++unexpected;
-        }
-      }
-    });
+
+  std::vector<std::thread> holders;
+  holders.reserve(kvstore::kMaxConcurrentClientRequests);
+  for (std::size_t t = 0; t < kvstore::kMaxConcurrentClientRequests; ++t) {
+    holders.emplace_back([&] { GetCode(addr, own); });
   }
-  for (auto& thread : threads) {
+  EXPECT_TRUE(WaitFor([&] { return GetCode(addr, wrong) == kRpcFailed; }, 2s));
+  auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(PutCode(addr, wrong, "v"), kRpcFailed);
+  EXPECT_EQ(DeleteCode(addr, wrong), kRpcFailed);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  for (auto& thread : holders) {
     thread.join();
   }
-  EXPECT_EQ(unexpected.load(), 0);
-  EXPECT_EQ(PutCode(addr, KeyFor(0, 3), "v", 2s), kOk);
+  EXPECT_EQ(PutCode(addr, wrong, "v"), kWrongShard);
+  EXPECT_EQ(GetCode(addr, wrong), kWrongShard);
+  EXPECT_EQ(DeleteCode(addr, wrong), kWrongShard);
 }
 
 TEST_F(KvServerShardTest, StatusReportsShardIdAndCount) {

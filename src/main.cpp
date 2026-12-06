@@ -15,7 +15,8 @@ int Fail(const std::string& message) {
       << "kvserver: " << message
       << "\nusage: kvserver --id N --listen host:port --data-dir DIR [--peers 2=host:port,...]"
          " [--snapshot-threshold N (0 disables, default 10000, max 100000000)]"
-         " [--shard-id N (default 0) --shard-count N (1..64, default 1)]\n";
+         " [--shard-id N (0..63, must be < --shard-count, default 0)"
+         " --shard-count N (1..64, default 1)]\n";
   return 2;
 }
 
