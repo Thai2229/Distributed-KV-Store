@@ -117,6 +117,14 @@ std::function<std::string()> KvStore::Capture() const {
   return [copy] { return SerializeMap(*copy); };
 }
 
+SlotPage KvStore::ScanSlot(std::uint32_t, std::string_view, std::size_t) const {
+  throw std::logic_error("not implemented");
+}
+
+SlotDigest KvStore::SlotChecksum(std::uint32_t) const { throw std::logic_error("not implemented"); }
+
+std::size_t KvStore::DeleteSlot(std::uint32_t) { throw std::logic_error("not implemented"); }
+
 void KvStore::Restore(std::string_view data) {
   if (data.size() < 8) {
     throw std::runtime_error("snapshot truncated");

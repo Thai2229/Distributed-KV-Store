@@ -8,12 +8,25 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "kvstore/snapshot_file.h"
 
 namespace kvstore {
 
 constexpr std::uint64_t kMaxSnapshotEntries = 4'000'000;
+
+struct SlotPage {
+  std::vector<std::pair<std::string, std::string>> entries;
+  bool done;
+  std::string next_cursor;
+};
+
+struct SlotDigest {
+  std::uint64_t count;
+  std::uint32_t crc;
+};
 
 class KvStore {
  public:
@@ -35,6 +48,15 @@ class KvStore {
   // Replaces all contents. Throws std::runtime_error on malformed data (or std::bad_alloc),
   // store unchanged.
   void Restore(std::string_view data);
+  // Entries of `slot` in ascending key order strictly after `cursor` (empty = from the start),
+  // stopping once key+value bytes reach max_bytes (at least one entry if any remain).
+  // next_cursor is the last returned key. Throws std::out_of_range if slot >= kSlots.
+  SlotPage ScanSlot(std::uint32_t slot, std::string_view cursor, std::size_t max_bytes) const;
+  // Count and CRC32 over the slot's entries in ascending key order of
+  // [u32 klen][key][u32 vlen][value] (little endian).
+  SlotDigest SlotChecksum(std::uint32_t slot) const;
+  // Removes every key of the slot; returns how many were removed.
+  std::size_t DeleteSlot(std::uint32_t slot);
 
  private:
   mutable std::shared_mutex mutex_;
