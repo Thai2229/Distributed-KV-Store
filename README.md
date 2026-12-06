@@ -15,7 +15,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 387 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
+The 424 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
 
 ## Run a 3-node cluster
 
@@ -39,8 +39,25 @@ Without Docker, start `kvserver` three times, for example `kvserver --id 1 --lis
 
 `python/kvclient` is a small Python client with the same behaviour as the C++ `KvClient`: it follows NOT_LEADER redirects, retries on UNAVAILABLE and TIMEOUT, and bounds each call with a deadline. A put that ends in a timeout is indeterminate, it may still commit.
 Install with `pip install -r python/requirements.txt`, then `cd python && python gen_stubs.py` generates the gRPC stubs from `proto/kv.proto` (they are not committed).
-`python -m kvclient --endpoints a:50051,b:50051 put|get|delete|status` uses the same exit codes as `kvctl`.
+`python -m kvclient --endpoints a:50051,b:50051 put|get|delete|status|metrics` uses the same exit codes as `kvctl`.
 Requires Python 3.10 or newer (CI runs 3.12). Run `python -m pytest python/tests`. Set `KV_BUILD_DIR` to a build directory with `kvserver` to also run the 3-node integration test.
+
+## Metrics
+
+Every node reports counters, gauges and latency histograms in its Status reply. Counters are the Put, Get and Delete requests that succeeded (`puts_ok`, `gets_ok`, `deletes_ok`) and the ones that failed, split by reason (`client_unavailable`, `client_timeouts`, `client_not_leader`, `client_invalid`, `client_wrong_shard`), plus Raft events (`elections_started`, `elections_won`, `pre_votes_started`, `snapshots_taken`, `snapshots_failed`, `snapshots_installed`, `entries_applied`). Gauges are `last_applied`, `snapshot_index`, `log_entries`, `store_keys` and `store_bytes`. Each request is counted once. Each operation also has a latency histogram in microseconds with buckets up to 1000, 5000, 20000, 100000, 500000 and above, plus a sum and a count. The histograms cover every request that reaches a handler, whatever its outcome, and the bucket counts are not cumulative.
+
+```
+$ kvctl --endpoints kv1:50051 metrics
+kv1:50051 puts_ok=12
+kv1:50051 client_not_leader=0
+...
+kv1:50051 put_latency_us_le_1000=3
+kv1:50051 put_latency_us_le_inf=0
+kv1:50051 put_latency_sum_us=45678
+kv1:50051 put_latency_count=12
+```
+
+`kvctl metrics` takes no arguments, works with `--shards` like `status`, and exits 0 if at least one node answered (with `--shards`, if every shard has one). `python -m kvclient ... metrics` prints the same lines. Counters live in memory and start at zero when the process restarts. There is no Prometheus endpoint and no histogram export beyond this output. Polling Status does not change the counters.
 
 ## Sharding
 

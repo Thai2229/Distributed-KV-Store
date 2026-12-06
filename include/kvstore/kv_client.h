@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace kvstore {
@@ -35,6 +36,10 @@ class KvClient {
     std::uint64_t last_log_index = 0;
     std::uint32_t shard_id = 0;
     std::uint32_t shard_count = 0;  // 0: server predates sharding (treat as 1)
+    // The Status metrics as (name, value) in print order: scalars, then per operation the
+    // <op>_latency_us_le_<bound> buckets, <op>_latency_sum_us and <op>_latency_count.
+    // All zeros for a server that predates metrics.
+    std::vector<std::pair<std::string, std::uint64_t>> metrics;
   };
 
   explicit KvClient(std::vector<std::string> endpoints,

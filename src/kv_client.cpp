@@ -3,6 +3,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -223,6 +224,28 @@ KvClient::StatusInfo KvClient::Status(const std::string& endpoint) {
   info.last_log_index = resp.last_log_index();
   info.shard_id = resp.shard_id();
   info.shard_count = resp.shard_count();
+  // Reflection keeps this in step with the proto: a repeated field is a histogram's buckets.
+  constexpr std::array<const char*, 6> kBounds = {"1000",   "5000",   "20000",
+                                                  "100000", "500000", "inf"};
+  const auto* descriptor = v1::Metrics::descriptor();
+  const auto* reflection = v1::Metrics::GetReflection();
+  const v1::Metrics& metrics = resp.metrics();
+  for (int n = 0; n < descriptor->field_count(); ++n) {
+    const auto* field = descriptor->field(n);
+    if (!field->is_repeated()) {
+      info.metrics.emplace_back(field->name(), reflection->GetUInt64(metrics, field));
+      continue;
+    }
+    std::string op = field->name().substr(0, field->name().find("_latency"));
+    for (int bucket = 0; bucket < static_cast<int>(kBounds.size()); ++bucket) {
+      uint64_t count = 0;
+      if (bucket < reflection->FieldSize(metrics, field)) {
+        count = reflection->GetRepeatedUInt64(metrics, field, bucket);
+      }
+      info.metrics.emplace_back(
+          op + "_latency_us_le_" + kBounds.at(static_cast<std::size_t>(bucket)), count);
+    }
+  }
   return info;
 }
 

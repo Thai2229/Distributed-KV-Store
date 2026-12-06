@@ -3,7 +3,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,7 @@ class StatusInfo:
     shard_count: int = 1  # StatusResponse sends 0 from a server older than sharding: one shard
     ok: bool = True
     error: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)  # counters and gauges as ints, <op>_latency_buckets as lists of 6 ints
 
 
 def _plausible(hint: str) -> bool:
@@ -130,9 +131,15 @@ class KvClient:
             raise KvError(f"{endpoint}: {e.details()}") from e
         if resp.code != kv_pb2.OK:
             raise KvError(f"{endpoint}: node returned an error code")
+        metrics: dict[str, Any] = {}
+        for field_ in kv_pb2.Metrics.DESCRIPTOR.fields:
+            value = getattr(resp.metrics, field_.name)
+            if field_.name.endswith("_buckets"):
+                value = list(value) + [0] * (6 - len(value))
+            metrics[field_.name] = value
         return StatusInfo(
             resp.node_id, resp.role, resp.term, resp.leader_id, resp.commit_index, resp.last_log_index,
-            resp.shard_id, max(resp.shard_count, 1),
+            resp.shard_id, max(resp.shard_count, 1), metrics=metrics,
         )
 
     def _stub(self, endpoint: str) -> Any:
