@@ -37,3 +37,14 @@ gtest_discover_tests(kvctl_process_test PROPERTIES TIMEOUT 120)
 add_executable(kvserver_snapshot_tests kvserver_snapshot_test.cpp)
 target_link_libraries(kvserver_snapshot_tests PRIVATE kvstore_core GTest::gtest_main)
 gtest_discover_tests(kvserver_snapshot_tests PROPERTIES TIMEOUT 120)
+
+add_executable(sharded_client_tests sharded_client_test.cpp)
+target_link_libraries(sharded_client_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(sharded_client_tests PROPERTIES TIMEOUT 120)
+
+add_executable(sharded_e2e_process_test sharded_e2e_process_test.cpp)
+target_link_libraries(sharded_e2e_process_test PRIVATE kvstore_core GTest::gtest_main)
+target_compile_definitions(sharded_e2e_process_test PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>"
+                                                            KVCTL_BINARY="$<TARGET_FILE:kvctl>")
+add_dependencies(sharded_e2e_process_test kvserver kvctl)
+gtest_discover_tests(sharded_e2e_process_test PROPERTIES TIMEOUT 180)

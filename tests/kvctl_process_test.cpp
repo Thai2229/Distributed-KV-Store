@@ -7,70 +7,18 @@
 #include <csignal>
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "ctl_util.h"
+#include "kvstore/shard_map.h"
 #include "net_util.h"
+#include "shard_procs.h"
 
 using namespace std::chrono_literals;
 
 namespace {
-
-struct CtlResult {
-  int exit_code = -1;
-  std::string out;
-  std::string err;
-};
-
-std::string ReadAll(int fd) {
-  std::string data;
-  std::array<char, 4096> buf{};
-  ssize_t n = 0;
-  while ((n = read(fd, buf.data(), buf.size())) > 0) {
-    data.append(buf.data(), static_cast<std::size_t>(n));
-  }
-  return data;
-}
-
-// Runs kvctl with args, capturing stdout/stderr. Output is small, so reading stdout to EOF
-// before stderr cannot deadlock on a full pipe.
-CtlResult RunCtl(const std::vector<std::string>& args) {
-  std::array<int, 2> out_pipe{};
-  std::array<int, 2> err_pipe{};
-  if (pipe(out_pipe.data()) != 0 || pipe(err_pipe.data()) != 0) {
-    return {};
-  }
-  pid_t pid = fork();
-  if (pid == 0) {
-    dup2(out_pipe.at(1), STDOUT_FILENO);
-    dup2(err_pipe.at(1), STDERR_FILENO);
-    close(out_pipe.at(0));
-    close(out_pipe.at(1));
-    close(err_pipe.at(0));
-    close(err_pipe.at(1));
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(KVCTL_BINARY));
-    for (const auto& a : args) {
-      argv.push_back(const_cast<char*>(a.c_str()));
-    }
-    argv.push_back(nullptr);
-    execv(KVCTL_BINARY, argv.data());
-    _exit(127);
-  }
-  close(out_pipe.at(1));
-  close(err_pipe.at(1));
-  CtlResult result;
-  result.out = ReadAll(out_pipe.at(0));
-  result.err = ReadAll(err_pipe.at(0));
-  close(out_pipe.at(0));
-  close(err_pipe.at(0));
-  int status = 0;
-  waitpid(pid, &status, 0);
-  if (WIFEXITED(status)) {
-    result.exit_code = WEXITSTATUS(status);
-  }
-  return result;
-}
 
 class KvctlTest : public ::testing::Test {
  protected:
@@ -220,6 +168,111 @@ TEST(KvctlUnreachableTest, ExitsOneWithinDeadline) {
   EXPECT_EQ(result.exit_code, 1);
   EXPECT_FALSE(result.err.empty());
   EXPECT_LT(elapsed, 15s);
+}
+
+TEST(KvctlShardsFlagTest, EndpointsAndShardsTogetherIsAUsageError) {
+  auto a = RunCtl({"--endpoints", "127.0.0.1:1", "--shards", "0=127.0.0.1:2", "get", "k"});
+  EXPECT_EQ(a.exit_code, 2);
+  EXPECT_NE(a.err.find("both"), std::string::npos) << a.err;
+  auto b = RunCtl({"--shards", "0=127.0.0.1:2", "--endpoints", "127.0.0.1:1", "get", "k"});
+  EXPECT_EQ(b.exit_code, 2);
+  EXPECT_NE(b.err.find("both"), std::string::npos) << b.err;
+}
+
+TEST(KvctlShardsFlagTest, InvalidShardSpecIsAUsageErrorMentioningShards) {
+  for (const char* spec : {"", "garbage", "1=127.0.0.1:1", "0=127.0.0.1:1;2=127.0.0.1:2",
+                           "0=", "0=127.0.0.1:1;0=127.0.0.1:2", "0=127.0.0.1:1,127.0.0.1:1"}) {
+    auto result = RunCtl({"--shards", spec, "get", "k"});
+    EXPECT_EQ(result.exit_code, 2) << "spec: " << spec;
+    EXPECT_NE(result.err.find("invalid --shards"), std::string::npos) << spec << ": " << result.err;
+  }
+}
+
+TEST(KvctlShardsFlagTest, ShardsFlagRepeatedIsAUsageError) {
+  auto result = RunCtl({"--shards", "0=127.0.0.1:1", "--shards", "0=127.0.0.1:2", "get", "k"});
+  EXPECT_EQ(result.exit_code, 2);
+  EXPECT_NE(result.err.find("--shards"), std::string::npos) << result.err;
+}
+
+// Two real single-node shards, shared by the tests below (distinct keys, no cross-talk).
+class KvctlShardsTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    procs_ = std::make_unique<ShardProcesses>(2, 1);
+    procs_->Start();
+    ready_ = procs_->WaitReady(why_);
+    map_ = std::make_unique<kvstore::ShardMap>(procs_->Map());
+  }
+  static void TearDownTestSuite() { procs_.reset(); }
+  void SetUp() override { ASSERT_TRUE(ready_) << "sharded cluster not ready: " << why_; }
+  static CtlResult Ctl(std::vector<std::string> args) {
+    args.insert(args.begin(), {"--shards", procs_->Spec(), "--timeout-ms", "500"});
+    return RunCtl(args);
+  }
+  static CtlResult Direct(int shard, std::vector<std::string> args) {
+    args.insert(args.begin(), {"--endpoints", procs_->Addr(shard, 0), "--timeout-ms", "100"});
+    return RunCtl(args);
+  }
+  static std::string KeyOf(uint32_t shard, const std::string& prefix) {
+    return ShardProcesses::KeyForShard(*map_, shard, prefix, 0);
+  }
+  static std::unique_ptr<ShardProcesses> procs_;
+  static std::unique_ptr<kvstore::ShardMap> map_;
+  static bool ready_;
+  static std::string why_;
+};
+std::unique_ptr<ShardProcesses> KvctlShardsTest::procs_;
+std::unique_ptr<kvstore::ShardMap> KvctlShardsTest::map_;
+bool KvctlShardsTest::ready_ = false;
+std::string KvctlShardsTest::why_;
+
+TEST_F(KvctlShardsTest, PutGetDeleteRouteToTheOwningShard) {
+  for (uint32_t shard : {0U, 1U}) {
+    std::string key = KeyOf(shard, "route");
+    auto put = Ctl({"put", key, "val"});
+    EXPECT_EQ(put.exit_code, 0) << put.err;
+    EXPECT_EQ(put.out, "OK\n");
+    auto get = Ctl({"get", key});
+    EXPECT_EQ(get.exit_code, 0) << get.err;
+    EXPECT_EQ(get.out, "val\n");
+    // Only the owner holds it: the owner serves it, the other shard refuses (WRONG_SHARD).
+    EXPECT_EQ(Direct(static_cast<int>(shard), {"get", key}).out, "val\n");
+    EXPECT_EQ(Direct(static_cast<int>(1 - shard), {"get", key}).exit_code, 1);
+    auto del = Ctl({"delete", key});
+    EXPECT_EQ(del.exit_code, 0) << del.err;
+    EXPECT_EQ(del.out, "deleted\n");
+    EXPECT_EQ(Ctl({"get", key}).exit_code, 3);
+  }
+}
+
+TEST_F(KvctlShardsTest, StatusPrintsOneBlockPerShardPrefixedWithShardN) {
+  auto status = Ctl({"status"});
+  EXPECT_EQ(status.exit_code, 0) << status.err;
+  auto s0 = status.out.find("shard 0");
+  auto a0 = status.out.find(procs_->Addr(0, 0));
+  auto s1 = status.out.find("shard 1");
+  auto a1 = status.out.find(procs_->Addr(1, 0));
+  ASSERT_NE(s0, std::string::npos) << status.out;
+  ASSERT_NE(s1, std::string::npos) << status.out;
+  ASSERT_NE(a0, std::string::npos) << status.out;
+  ASSERT_NE(a1, std::string::npos) << status.out;
+  EXPECT_LT(s0, a0);
+  EXPECT_LT(a0, s1);
+  EXPECT_LT(s1, a1);
+}
+
+TEST_F(KvctlShardsTest, BenchAcceptsShardsAndEveryShardGetsWrites) {
+  auto bench = Ctl({"bench", "--ops", "200", "--threads", "2", "--read-ratio", "0"});
+  EXPECT_EQ(bench.exit_code, 0) << bench.err;
+  EXPECT_NE(bench.out.find("ops=200"), std::string::npos) << bench.out;
+  EXPECT_NE(bench.out.find("errors=0"), std::string::npos) << bench.out;
+  // Both shards' logs grew: bench spread its writes over the whole map.
+  for (int shard : {0, 1}) {
+    auto status = Direct(shard, {"status"});
+    auto pos = status.out.find("last_log=");
+    ASSERT_NE(pos, std::string::npos) << status.out;
+    EXPECT_GT(std::stoi(status.out.substr(pos + 9)), 20) << "shard " << shard << ": " << status.out;
+  }
 }
 
 }  // namespace
