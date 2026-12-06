@@ -202,7 +202,7 @@ SlotPage KvStore::ScanSlot(std::uint32_t slot, std::string_view cursor,
   SlotPage page{{}, true, {}};
   std::size_t bytes = 0;
   for (const auto* kv : rest) {
-    if (bytes >= max_bytes) {
+    if (!page.entries.empty() && bytes >= max_bytes) {
       page.done = false;
       break;
     }

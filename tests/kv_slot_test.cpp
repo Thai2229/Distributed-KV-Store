@@ -148,13 +148,34 @@ TEST(KvSlot, PagingOneEntryPerPageAndRoundTrip) {
     cursor = page.next_cursor;
     ASSERT_LT(pages, 20);
   }
-  EXPECT_GE(pages, 5);
+  EXPECT_EQ(pages, 5);
   std::vector<std::string> want;
   want.reserve(expected.size());
   for (const auto& kv : expected) {
     want.push_back(kv.first);
   }
   EXPECT_EQ(keys, want);
+}
+
+// A zero byte budget must still make progress (at least one entry per page), otherwise a consumer
+// that loops with cursor = next_cursor would never finish.
+TEST(KvSlot, ZeroMaxBytesStillReturnsOneEntryPerPage) {
+  KvStore store;
+  for (int i = 0; i < 3; ++i) {
+    store.Put(KeyInSlot(9, i), "v");
+  }
+  std::string cursor;
+  std::size_t total = 0;
+  for (int pages = 0; pages < 10; ++pages) {
+    auto page = store.ScanSlot(9, cursor, 0);
+    total += page.entries.size();
+    if (page.done) {
+      break;
+    }
+    ASSERT_EQ(page.entries.size(), 1U);
+    cursor = page.next_cursor;
+  }
+  EXPECT_EQ(total, 3U);
 }
 
 TEST(KvSlot, HugeMaxBytesReturnsAllInOnePageDone) {
