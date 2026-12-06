@@ -10,7 +10,7 @@ from test_client import closed_port, start  # noqa: F401  (start is a fixture)
 
 COUNTERS = [
     "puts_ok", "gets_ok", "deletes_ok", "client_unavailable", "client_timeouts", "client_not_leader",
-    "client_invalid", "client_wrong_shard", "client_migrating", "elections_started", "elections_won", "pre_votes_started",
+    "client_invalid", "client_wrong_shard", "client_migrating", "admin_calls_ok", "admin_calls_denied", "elections_started", "elections_won", "pre_votes_started",
     "snapshots_taken", "snapshots_failed", "snapshots_installed", "entries_applied", "snapshot_index",
     "last_applied", "log_entries", "store_keys", "store_bytes",
 ]

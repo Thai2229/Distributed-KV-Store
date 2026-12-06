@@ -21,6 +21,9 @@ inline constexpr std::size_t kMaxValueBytes = std::size_t{1024} * 1024;
 inline constexpr std::size_t kMaxAppendEntries = 1024;  // entries per AppendEntries
 inline constexpr std::size_t kMaxCommandBytes = kMaxValueBytes + kMaxKeyBytes + 64;
 constexpr std::size_t kMaxConcurrentClientRequests = 32;  // Put/Delete/Get in flight
+constexpr std::size_t kMaxConcurrentAdminRequests = 8;    // AdminService calls in flight
+inline constexpr std::size_t kMaxScanPageBytes = std::size_t{256} * 1024;
+inline constexpr std::size_t kMaxImportBatchEntries = 1024;
 
 // How a shard seeds its slot table (SLOT_INIT) the first time it has a leader. kEven: slot s
 // belongs to shard ShardOfSlot(s, shard_count) (the static ShardMap assignment). kNone: this shard
@@ -37,12 +40,16 @@ struct ServerConfig {
   uint32_t shard_id = 0;     // this node's cluster owns the slots of this shard
   uint32_t shard_count = 1;  // 1..64; 1 means unsharded
   InitialSlots initial_slots = InitialSlots::kEven;
+  // Token for AdminService (gRPC metadata x-admin-token). Empty: every admin RPC is refused.
+  std::string admin_token = {};
   std::chrono::milliseconds rpc_deadline{300};
   std::chrono::milliseconds request_timeout{3000};
   // Test seam: called on the snapshot thread, inside the serializer, just before it serializes.
   std::function<void()> snapshot_test_gate = {};
   // Test seam: called by Put/Delete after the slot check and before the entry is proposed.
   std::function<void()> submit_test_gate = {};
+  // Test seam: called by every admin RPC after authentication and admission, before it runs.
+  std::function<void()> admin_test_gate = {};
 };
 
 // One gRPC server hosting RaftService and KvService on top of a RaftNode and an in-memory KvStore

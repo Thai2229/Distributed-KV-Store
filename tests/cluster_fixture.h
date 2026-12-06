@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -41,6 +42,8 @@ class Cluster {
     config.shard_id = shard_id;
     config.shard_count = shard_count;
     config.initial_slots = initial_slots;
+    config.admin_token = admin_token;
+    config.admin_test_gate = admin_test_gate;
     auto& server = servers_.at(static_cast<std::size_t>(i));
     server = std::make_unique<kvstore::KvServer>(config);
     server->Start();
@@ -49,6 +52,8 @@ class Cluster {
   kvstore::RaftConfig raft = kFast;  // used by the next Start()
   uint32_t shard_id = 0;             // used by the next Start()
   uint32_t shard_count = 1;
+  std::string admin_token = {};  // used by the next Start()
+  std::function<void()> admin_test_gate;
   kvstore::InitialSlots initial_slots = kvstore::InitialSlots::kEven;
   void StartAll() {
     for (int i = 0; i < static_cast<int>(ports_.size()); ++i) {
