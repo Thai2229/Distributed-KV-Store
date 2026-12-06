@@ -14,6 +14,10 @@ inline constexpr uint32_t kSlots = 256;
 // modulo kSlots. Fixed on purpose so clients in other languages can match.
 uint32_t SlotOf(std::string_view key);
 
+// Shard owning `slot` when the keyspace is split into `count` shards (the range formula the
+// ShardMap uses). Throws std::out_of_range if slot >= kSlots or count is 0 or > 64.
+uint32_t ShardOfSlot(uint32_t slot, uint32_t count);
+
 // Pure slot -> shard -> endpoints map. Shard i of N owns slots [i*256/N, (i+1)*256/N).
 class ShardMap {
  public:

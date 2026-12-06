@@ -18,6 +18,7 @@
 #include "kv.grpc.pb.h"
 #include "kvstore/grpc_transport.h"
 #include "kvstore/kv_store.h"
+#include "kvstore/shard_map.h"
 
 namespace kvstore {
 
@@ -68,7 +69,17 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
   using Id = std::pair<uint64_t, uint64_t>;
   using Clock = std::chrono::steady_clock;
 
-  explicit Impl(ServerConfig cfg) : config(std::move(cfg)) {}
+  explicit Impl(ServerConfig cfg) : config(std::move(cfg)) {
+    if (config.shard_count < 1 || config.shard_count > 64 ||
+        config.shard_id >= config.shard_count) {
+      throw std::invalid_argument("shard_count must be 1..64 and shard_id < shard_count");
+    }
+  }
+
+  bool WrongShard(const std::string& key) const {
+    return config.shard_count > 1 &&
+           ShardOfSlot(SlotOf(key), config.shard_count) != config.shard_id;
+  }
 
   ServerConfig config;
   KvStore store;
@@ -229,14 +240,18 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Put(grpc::ServerContext*, const v1::PutRequest* request,
                    v1::PutResponse* response) override {
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
-    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes ||
         request->value().size() > kMaxValueBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
+    }
+    if (WrongShard(request->key())) {
+      response->set_code(v1::WRONG_SHARD);
+      return grpc::Status::OK;
+    }
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     std::string leader;
     bool existed = false;
@@ -247,13 +262,17 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Delete(grpc::ServerContext*, const v1::DeleteRequest* request,
                       v1::DeleteResponse* response) override {
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
-    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
+    }
+    if (WrongShard(request->key())) {
+      response->set_code(v1::WRONG_SHARD);
+      return grpc::Status::OK;
+    }
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     std::string leader;
     bool existed = false;
@@ -265,13 +284,17 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
 
   grpc::Status Get(grpc::ServerContext*, const v1::GetRequest* request,
                    v1::GetResponse* response) override {
-    Admission admission(in_flight);
-    if (!admission.admitted) {
-      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
-    }
     if (request->key().empty() || request->key().size() > kMaxKeyBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
+    }
+    if (WrongShard(request->key())) {
+      response->set_code(v1::WRONG_SHARD);
+      return grpc::Status::OK;
+    }
+    Admission admission(in_flight);
+    if (!admission.admitted) {
+      return {grpc::StatusCode::UNAVAILABLE, "too many concurrent requests"};
     }
     auto deadline = Clock::now() + config.request_timeout;
     while (!stopped) {
@@ -326,6 +349,8 @@ struct KvServer::Impl : v1::RaftService::Service, v1::KvService::Service {
     response->set_leader_id(node->LeaderId().value_or(-1));
     response->set_commit_index(node->CommitIndex());
     response->set_last_log_index(node->LastLogIndex());
+    response->set_shard_id(config.shard_id);
+    response->set_shard_count(config.shard_count);
     return grpc::Status::OK;
   }
 };
