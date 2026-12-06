@@ -188,6 +188,32 @@ std::optional<ImportData> DecodeImportData(const std::string& in) {
   return data;
 }
 
+const char* KindName(SlotCommand::Kind kind) {
+  switch (kind) {
+    case SlotCommand::kInit:
+      return "INIT";
+    case SlotCommand::kExportBegin:
+      return "EXPORT_BEGIN";
+    case SlotCommand::kExportAbort:
+      return "EXPORT_ABORT";
+    case SlotCommand::kHandoff:
+      return "HANDOFF";
+    case SlotCommand::kImportBegin:
+      return "IMPORT_BEGIN";
+    case SlotCommand::kImportCommit:
+      return "IMPORT_COMMIT";
+    case SlotCommand::kImportAbort:
+      return "IMPORT_ABORT";
+    case SlotCommand::kPurge:
+      return "PURGE";
+  }
+  return "?";
+}
+
+// A move's ver counts moves of one slot: anything above this is a client bug.
+constexpr uint64_t kMaxAdminVer = uint64_t{1} << 40;
+constexpr int kMaxDeniedLogsPerSecond = 10;
+
 // What applying one slot entry (SlotCommand or IMPORT_DATA) did, for the admin call waiting on it.
 struct SlotOutcome {
   std::size_t size = 0;
@@ -380,7 +406,10 @@ struct KvServer::Impl : v1::RaftService::Service,
   std::unique_ptr<GrpcTransport> transport;
   std::unique_ptr<RaftNode> node;
   std::unique_ptr<grpc::Server> server;
-  std::atomic<std::size_t> in_flight{0};          // Put/Get/Delete calls being served
+  std::atomic<std::size_t> in_flight{0};  // Put/Get/Delete calls being served
+  std::mutex denied_log_mutex;
+  int64_t denied_log_second = 0;  // guarded by denied_log_mutex
+  int denied_log_count = 0;
   std::atomic<std::size_t> admin_in_flight{0};    // AdminService calls being served
   std::map<uint64_t, SlotOutcome> slot_outcomes;  // index -> outcome, newest kMaxSlotOutcomes
   ClientCounters counters;
@@ -448,6 +477,12 @@ struct KvServer::Impl : v1::RaftService::Service,
         if (applied &&
             (cmd->kind == SlotCommand::kPurge || cmd->kind == SlotCommand::kImportAbort)) {
           store.DeleteSlot(cmd->slot);
+        }
+        if (applied &&
+            (cmd->kind == SlotCommand::kHandoff || cmd->kind == SlotCommand::kPurge ||
+             cmd->kind == SlotCommand::kImportAbort || cmd->kind == SlotCommand::kExportAbort)) {
+          std::cerr << "kvserver: slot command applied: " << KindName(cmd->kind) << " slot "
+                    << cmd->slot << " ver " << cmd->ver << " (log index " << index << ")\n";
         }
         RecordOutcome(index, command, applied, cmd->slot);
       }
@@ -817,12 +852,32 @@ struct KvServer::Impl : v1::RaftService::Service,
                         std::string_view(first->second.data(), first->second.size()));
   }
 
+  // One stderr line per refused admin call, at most kMaxDeniedLogsPerSecond per second. Never the
+  // token.
+  void LogDenied(const char* method, const std::string& peer) {
+    auto second =
+        std::chrono::duration_cast<std::chrono::seconds>(Clock::now().time_since_epoch()).count();
+    {
+      std::lock_guard lock(denied_log_mutex);
+      if (second != denied_log_second) {
+        denied_log_second = second;
+        denied_log_count = 0;
+      }
+      if (denied_log_count++ >= kMaxDeniedLogsPerSecond) {
+        return;
+      }
+    }
+    std::cerr << "kvserver: admin call denied: " << method << " from " << peer << "\n";
+  }
+
   // Authentication, admission control, then the body. Only authenticated calls answered with code
   // OK count as admin_calls_ok.
   template <class Response, class Body>
-  grpc::Status Admin(const grpc::ServerContext* context, Response* response, Body body) {
+  grpc::Status Admin(const grpc::ServerContext* context, const char* method, Response* response,
+                     Body body) {
     if (!AdminAllowed(context)) {
       counters.admin_denied.fetch_add(1, std::memory_order_relaxed);
+      LogDenied(method, context->peer());
       return {grpc::StatusCode::PERMISSION_DENIED, "admin access denied"};
     }
     Admission admission(admin_in_flight, kMaxConcurrentAdminRequests);
@@ -911,22 +966,24 @@ struct KvServer::Impl : v1::RaftService::Service,
 
   grpc::Status SlotAdmin(grpc::ServerContext* context, const v1::SlotAdminRequest* request,
                          v1::SlotAdminResponse* response) override {
-    return Admin(context, response, [&] { return SlotAdminBody(request, response); });
+    return Admin(context, "SlotAdmin", response, [&] { return SlotAdminBody(request, response); });
   }
 
   grpc::Status ScanSlot(grpc::ServerContext* context, const v1::ScanSlotRequest* request,
                         v1::ScanSlotResponse* response) override {
-    return Admin(context, response, [&] { return ScanSlotBody(request, response); });
+    return Admin(context, "ScanSlot", response, [&] { return ScanSlotBody(request, response); });
   }
 
   grpc::Status SlotChecksum(grpc::ServerContext* context, const v1::SlotChecksumRequest* request,
                             v1::SlotChecksumResponse* response) override {
-    return Admin(context, response, [&] { return SlotChecksumBody(request, response); });
+    return Admin(context, "SlotChecksum", response,
+                 [&] { return SlotChecksumBody(request, response); });
   }
 
   grpc::Status ImportBatch(grpc::ServerContext* context, const v1::ImportBatchRequest* request,
                            v1::ImportBatchResponse* response) override {
-    return Admin(context, response, [&] { return ImportBatchBody(request, response); });
+    return Admin(context, "ImportBatch", response,
+                 [&] { return ImportBatchBody(request, response); });
   }
 
   grpc::Status SlotAdminBody(const v1::SlotAdminRequest* request, v1::SlotAdminResponse* response) {
@@ -934,9 +991,9 @@ struct KvServer::Impl : v1::RaftService::Service,
                      request->kind() == v1::SLOT_CMD_HANDOFF ||
                      request->kind() == v1::SLOT_CMD_IMPORT_BEGIN;
     if (request->kind() < v1::SLOT_CMD_EXPORT_BEGIN || request->kind() > v1::SLOT_CMD_PURGE ||
-        request->slot() >= kSlots || request->ver() == 0 ||
+        request->slot() >= kSlots || request->ver() == 0 || request->ver() > kMaxAdminVer ||
         (uses_peer &&
-         (request->peer() >= SlotTable::kMaxShards || request->peer() == config.shard_id)) ||
+         (request->peer() >= config.shard_count || request->peer() == config.shard_id)) ||
         (!uses_peer && request->peer() != 0)) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
@@ -985,13 +1042,25 @@ struct KvServer::Impl : v1::RaftService::Service,
       return grpc::Status::OK;
     }
     SlotPage page = store.ScanSlot(request->slot(), request->cursor(), request->max_bytes());
+    // Stop before an entry that would make the page's ImportBatch encoding exceed
+    // kMaxCommandBytes; the first entry always fits (key and value limits).
+    std::size_t encoded = kImportHeaderBytes;
+    bool done = page.done;
+    std::string next_cursor = std::move(page.next_cursor);
     for (auto& [key, value] : page.entries) {
+      std::size_t entry_bytes = kImportEntryOverhead + key.size() + value.size();
+      if (response->entries_size() > 0 && encoded + entry_bytes > kMaxCommandBytes) {
+        done = false;
+        next_cursor = response->entries(response->entries_size() - 1).key();
+        break;
+      }
+      encoded += entry_bytes;
       v1::KeyValue* entry = response->add_entries();
       entry->set_key(std::move(key));
       entry->set_value(std::move(value));
     }
-    response->set_done(page.done);
-    response->set_next_cursor(std::move(page.next_cursor));
+    response->set_done(done);
+    response->set_next_cursor(std::move(next_cursor));
     return grpc::Status::OK;
   }
 
@@ -1033,8 +1102,8 @@ struct KvServer::Impl : v1::RaftService::Service,
     for (const v1::KeyValue& entry : request->entries()) {
       entries_ok = entries_ok && ImportEntryOk(entry.key(), entry.value(), request->slot());
     }
-    if (request->slot() >= kSlots || request->ver() == 0 || !entries_ok ||
-        ImportDataBytes(request->entries()) > kMaxCommandBytes) {
+    if (request->slot() >= kSlots || request->ver() == 0 || request->ver() > kMaxAdminVer ||
+        !entries_ok || ImportDataBytes(request->entries()) > kMaxCommandBytes) {
       response->set_code(v1::INVALID_ARGUMENT);
       return grpc::Status::OK;
     }
