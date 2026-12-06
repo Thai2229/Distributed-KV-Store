@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from kvclient import KvClient, KvError
+from kvclient import KvClient, KvError, ShardedClient
 
 BUILD = os.environ.get("KV_BUILD_DIR")
 pytestmark = pytest.mark.skipif(not BUILD, reason="KV_BUILD_DIR not set")
@@ -62,3 +62,43 @@ def test_put_get_delete_and_redirect_through_follower(cluster: list[str]) -> Non
     assert client.get("greeting").value == b"hello"
     assert client.delete("greeting").existed
     assert not client.get("greeting").found
+
+
+def test_sharded_routing_agrees_with_kvctl(tmp_path: Path) -> None:
+    ports = free_ports(6)
+    shards = [[f"127.0.0.1:{p}" for p in ports[:3]], [f"127.0.0.1:{p}" for p in ports[3:]]]
+    procs = []
+    for shard, endpoints in enumerate(shards):
+        for i, endpoint in enumerate(endpoints, start=1):
+            peers = ",".join(f"{j}=127.0.0.1:{p.split(':')[1]}" for j, p in enumerate(endpoints, start=1) if j != i)
+            log = (tmp_path / f"s{shard}n{i}.log").open("wb")
+            procs.append(subprocess.Popen(
+                [str(Path(str(BUILD)) / "kvserver"), "--id", str(i), "--listen", endpoint,
+                 "--data-dir", str(tmp_path / f"data{shard}{i}"), "--peers", peers,
+                 "--shard-id", str(shard), "--shard-count", "2"],
+                stdout=log, stderr=log))
+    try:
+        for endpoints in shards:
+            wait_for_leader(endpoints)
+        spec = ";".join(f"{i}={','.join(eps)}" for i, eps in enumerate(shards))
+        with ShardedClient(spec, rpc_timeout=2, retry_deadline=15) as client:
+            for i in range(50):
+                client.put(f"key-{i}", f"value-{i}")
+            for i in range(50):
+                assert client.get(f"key-{i}").value == f"value-{i}".encode()
+            client.put("caf\u00e9", "binary-ok")  # a key with bytes >= 0x80 routes the same in C++
+            for shard in client.status():
+                assert all(node.ok and node.shard_count == 2 for node in shard)
+        for i in range(50):
+            out = subprocess.run(
+                [str(Path(str(BUILD)) / "kvctl"), "--shards", spec, "get", f"key-{i}"],
+                capture_output=True, text=True, timeout=30, check=True)
+            assert out.stdout == f"value-{i}\n"
+        out = subprocess.run(
+            [str(Path(str(BUILD)) / "kvctl"), "--shards", spec, "get", "caf\u00e9"],
+            capture_output=True, text=True, timeout=30, check=True)
+        assert out.stdout == "binary-ok\n"
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
