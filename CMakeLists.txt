@@ -25,7 +25,7 @@ add_custom_command(
     VERBATIM)
 set_source_files_properties(${KV_GEN_SRCS} PROPERTIES COMPILE_OPTIONS "-w")
 
-add_library(kvstore_core STATIC src/version.cpp src/kv_store.cpp src/thread_pool.cpp src/wal.cpp src/snapshot_file.cpp
+add_library(kvstore_core STATIC src/version.cpp src/kv_store.cpp src/thread_pool.cpp src/wal.cpp src/snapshot_file.cpp src/shard_map.cpp
     src/durable_kv_store.cpp src/raft.cpp src/grpc_transport.cpp src/kv_server.cpp src/kv_client.cpp src/bench.cpp
     ${KV_GEN_SRCS})
 target_include_directories(kvstore_core PUBLIC include)
