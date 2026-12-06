@@ -26,7 +26,9 @@ class ShardedClient {
   KvClient::Result Get(const std::string& key);
   KvClient::Result Delete(const std::string& key);
   // Result[shard][i] is the status of Endpoints(shard)[i]; a node that cannot be reached has
-  // ok=false and an error. Not atomic across shards.
+  // ok=false and an error. Not atomic across shards. Queries run one after another, so with
+  // blackholed hosts the worst case is shards x endpoints x rpc_timeout (connection refused fails
+  // fast).
   std::vector<std::vector<KvClient::StatusInfo>> Status();
 
  private:

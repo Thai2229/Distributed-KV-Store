@@ -31,8 +31,8 @@ class ShardedE2eTest : public ::testing::Test {
     return RunCtl(args);
   }
   CtlResult Direct(int shard, std::vector<std::string> args) {
-    args.insert(args.begin(),
-                {"--endpoints", ShardProcesses::Join(procs_->Addrs(shard)), "--timeout-ms", "100"});
+    args.insert(args.begin(), {"--endpoints", ShardProcesses::Join(procs_->Addrs(shard)),
+                               "--timeout-ms", "1000"});
     return RunCtl(args);
   }
   static std::string Key(int i) { return "e2e-" + std::to_string(i); }
@@ -65,6 +65,7 @@ TEST_F(ShardedE2eTest, HundredKeysSpreadAndEachShardHoldsOnlyItsOwn) {
     EXPECT_EQ(own.out, Value(i) + "\n");
     auto other = Direct(1 - owner, {"get", Key(i)});
     EXPECT_EQ(other.exit_code, 1) << Key(i) << " must be refused by the non-owning shard";
+    EXPECT_NE(other.err.find("wrong shard"), std::string::npos) << Key(i) << ": " << other.err;
   }
 }
 

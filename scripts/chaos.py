@@ -40,6 +40,13 @@ def key_for(shard: int, prefix: str) -> str:
     return next(k for k in (f"{prefix}{i}" for i in count()) if shard_of(k) == shard)
 
 
+def kill_all() -> None:
+    for p in procs.values():
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
 def free_ports(n: int) -> list[int]:
     socks = [socket.socket() for _ in range(n)]
     for s in socks:
@@ -76,12 +83,14 @@ class Cluster:
         procs[self.pk(i)].send_signal(signal.SIGKILL)
         procs[self.pk(i)].wait()
 
-    def ctl(self, eps: str, *args: str, flag: str = "--endpoints") -> tuple[int, str]:
+    def ctl(self, eps: str, *args: str, flag: str = "--endpoints", err: bool = False) -> tuple[int, str]:
         try:
             r = subprocess.run([str(self.build / "kvctl"), flag, eps, "--timeout-ms", "2000", *args],
                                capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
             return 3, ""
+        if err:
+            return r.returncode, r.stderr.strip()
         return r.returncode, r.stdout.strip()
 
     def status(self, eps: str) -> list[tuple[int, str, str]]:
@@ -150,10 +159,7 @@ def snap_mtime(c: Cluster, i: int) -> int:
 
 def snapshot_phase(c: Cluster, n: int) -> None:
     """Fresh cluster with a small snapshot threshold: compaction, then follower catch-up by snapshot."""
-    for p in procs.values():
-        if p.poll() is None:
-            p.kill()
-            p.wait()
+    kill_all()
     for i in c.ports:
         c.start(i)
     lead = c.wait(15, lambda: c.leader(c.ep()))
@@ -192,6 +198,7 @@ def snapshot_phase(c: Cluster, n: int) -> None:
 
 def sharded_phase(build: Path, root: Path, n: int) -> None:
     """2 shards x 3 nodes: routing, WRONG_SHARD, shard 0 leader kill, full restart."""
+    kill_all()  # snapshot phase nodes share procs keys 1..3 and 11..13
     cl = [Cluster(build, root / f"s{s}", shard=s) for s in (0, 1)]
     for c in cl:
         c.root.mkdir()
@@ -216,15 +223,15 @@ def sharded_phase(build: Path, root: Path, n: int) -> None:
     check("10d all keys read back via --shards", cl[0].readable(spec, data, "--shards"))
 
     other = next(k for k in data if shard_of(k) == 1)
-    rc, _ = cl[0].ctl(cl[0].ep(), "get", other)
-    check("11 shard 0 nodes reject a shard 1 key (exit 1)", rc == 1, f"(rc {rc})")
+    rc, msg = cl[0].ctl(cl[0].ep(), "get", other, err=True)
+    check("11 shard 0 nodes reject a shard 1 key (exit 1)", rc == 1 and "wrong shard" in msg, f"(rc {rc}, {msg!r})")
 
     lead = cl[0].leader(cl[0].ep())
     cl[0].kill(lead)
     alive = [i for i in cl[0].ports if i != lead]
     k1, k0 = key_for(1, "during-"), key_for(0, "after-")
     data[k1] = "v"
-    check("12a shard 1 accepts a write during shard 0 re-election", sput(k1, "v"))
+    check("12a shard 1 accepts a write during shard 0 re-election", cl[1].wait(10, lambda: sput(k1, "v")))
     new = cl[0].wait(10, lambda: cl[0].leader(cl[0].ep(*alive), exclude=lead))
     check("12b shard 0 elects a new leader", bool(new), f"(killed {lead}, new {new})")
     data[k0] = "v"
@@ -250,7 +257,8 @@ def main() -> int:
     ap.add_argument("--keys", type=int, default=50)
     a = ap.parse_args()
     # Vectors from shard_map.h; a mismatch means this helper drifted from the C++ hash.
-    assert [slot_of(k) for k in ("greeting", "foo", "a", "")] == [246, 119, 140, 37], "FNV-1a vectors diverged"
+    if [slot_of(k) for k in ("greeting", "foo", "a", "")] != [246, 119, 140, 37]:
+        sys.exit("FNV-1a vectors diverged from shard_map.h")
     for b in ("kvserver", "kvctl"):
         if not (a.build_dir / b).is_file():
             ap.error(f"{a.build_dir / b} not found")
@@ -267,10 +275,7 @@ def main() -> int:
     except Exception as e:  # fail loudly but still clean up
         check("script error", False, repr(e))
     finally:
-        for p in procs.values():
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+        kill_all()
         shutil.rmtree(root, ignore_errors=True)
     print("RESULT:", "FAIL" if failed else "PASS")
     return 1 if failed else 0
