@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -27,6 +28,10 @@ class KvStore {
   // [u32 key_len][key][u32 value_len][value], little endian. Throws std::runtime_error, before
   // copying anything, if the store exceeds kMaxSnapshotEntries or kMaxSnapshotBytes.
   std::string Serialize() const;
+  // Point-in-time copy of the store (same limits and throw as Serialize, checked before copying).
+  // The returned serializer owns the copy and returns exactly what Serialize() returned at the
+  // time of the call; it may run on any thread, any number of times.
+  std::function<std::string()> Capture() const;
   // Replaces all contents. Throws std::runtime_error on malformed data (or std::bad_alloc),
   // store unchanged.
   void Restore(std::string_view data);

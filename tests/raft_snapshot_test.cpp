@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -22,12 +23,15 @@
 #include <vector>
 
 #include "fake_network.h"
+#include "kvstore/crc32.h"
 #include "kvstore/raft.h"
 #include "kvstore/snapshot_file.h"
 #include "kvstore/wal.h"
 
 using kvstore::AppendEntriesArgs;
 using kvstore::AppendEntriesReply;
+using kvstore::InstallSnapshotArgs;
+using kvstore::InstallSnapshotReply;
 using kvstore::LogEntry;
 using kvstore::RaftConfig;
 using kvstore::RaftNode;
@@ -40,6 +44,20 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 namespace {
+
+// Joins on scope exit so a failed ASSERT never leaves a joinable thread behind.
+struct Joiner {
+  std::thread thread;
+  Joiner() = default;
+  explicit Joiner(std::thread t) : thread(std::move(t)) {}
+  Joiner(const Joiner&) = delete;
+  Joiner& operator=(const Joiner&) = delete;
+  ~Joiner() {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+};
 
 using Applied = std::vector<std::pair<uint64_t, std::string>>;
 using Entries = std::vector<LogEntry>;
@@ -114,6 +132,67 @@ struct Machine {
     return taken;
   }
 };
+
+// Background snapshot support. The serializer closure returned by the capture hook blocks until a
+// permit is available, so a test decides when each in-flight snapshot may finish.
+struct SnapGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  int permits = 0;
+  std::vector<uint64_t> copies;  // state captured, in capture order
+  std::atomic<int> captures{0};
+  std::atomic<int> entered{0};  // serializers that started
+  std::atomic<bool> throws{false};
+
+  void Release(int count = 1) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      permits += count;
+    }
+    cv.notify_all();
+  }
+  void ReleaseAll() { Release(1000000); }
+  std::vector<uint64_t> Copies() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return copies;
+  }
+  std::string Serialize(uint64_t copy) {
+    ++entered;
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait_for(lock, 30s, [this] { return permits > 0; });
+    --permits;
+    lock.unlock();
+    if (throws.load()) {
+      throw std::runtime_error("serialize of the captured copy failed");
+    }
+    return std::to_string(copy);
+  }
+};
+
+// Releases every permit on scope exit so a failed ASSERT never leaves a serializer blocked.
+struct GateGuard {
+  SnapGate& gate;
+  ~GateGuard() { gate.ReleaseAll(); }
+};
+
+// Installs `capture` (and no `take`) into hooks.
+bool SetCapture(SnapshotHooks& hooks, Machine& machine, SnapGate& gate) {
+  hooks.take = nullptr;
+  hooks.capture = [&machine, &gate] {
+    uint64_t copy = 0;
+    {
+      std::lock_guard<std::mutex> lock(machine.mutex);
+      copy = machine.count;
+    }
+    {
+      std::lock_guard<std::mutex> lock(gate.mutex);
+      gate.copies.push_back(copy);
+    }
+    ++gate.captures;
+    return std::function<std::string()>([&gate, copy] { return gate.Serialize(copy); });
+  };
+  return true;
+}
 
 class NullTransport : public kvstore::Transport {
  public:
@@ -213,6 +292,19 @@ class RaftSnapshotTest : public ::testing::Test {
   // Single started node that elects itself.
   std::unique_ptr<RaftNode> Single(const fs::path& state, Machine& machine, uint64_t threshold) {
     auto node = Open(state, machine, threshold, machine.Hooks());
+    node->Start();
+    EXPECT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+    return node;
+  }
+
+  // Single started node that elects itself, snapshotting through a gated capture hook.
+  std::unique_ptr<RaftNode> GatedSingle(const fs::path& state, Machine& machine, uint64_t threshold,
+                                        SnapGate& gate) {
+    SnapshotHooks hooks = machine.Hooks(false);
+    if (!SetCapture(hooks, machine, gate)) {
+      return nullptr;
+    }
+    auto node = Open(state, machine, threshold, std::move(hooks));
     node->Start();
     EXPECT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
     return node;
@@ -487,6 +579,256 @@ TEST_F(RaftSnapshotTest, ConsecutiveFailingSnapshotAttemptsLogOneStderrLine) {
     ++lines;
   }
   EXPECT_EQ(lines, 1) << text;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Background snapshot: capture on the applier thread, serialize and write on a snapshot thread
+
+TEST_F(RaftSnapshotTest, AppliesAndReadsKeepWorkingWhileSnapshotIsInFlightThenLandsCapturedIndex) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  SnapGate gate;
+  auto node = GatedSingle(state, machine, 5, gate);
+  ASSERT_NE(node, nullptr);
+  GateGuard guard{gate};
+  ProposeRange(*node, 1, 5);
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+  EXPECT_EQ(gate.Copies(), (std::vector<uint64_t>{5}));
+
+  ProposeRange(*node, 6, 25);
+  ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 25; }, 5s))
+      << "applier stalled behind the in-flight snapshot";
+  auto read = node->ReadIndex(2s);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_GE(read.value_or(0), 25U);
+  EXPECT_EQ(machine.AppliedCount(), 25U);
+  EXPECT_EQ(gate.captures.load(), 1);  // no second capture while one is in flight
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_FALSE(fs::exists(SnapPath(state)));
+
+  gate.Release();  // only the first serializer may finish; a later one blocks again
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 5; }));
+  SnapshotFile snap = ReadSnap(state);
+  EXPECT_EQ(snap.last_index, 5U);  // the captured index, not last_applied
+  EXPECT_EQ(snap.last_term, node->Term());
+  EXPECT_EQ(snap.data, "5");
+  EXPECT_FALSE(node->EntryAt(5).has_value());
+  for (uint64_t i = 6; i <= 25; ++i) {
+    EXPECT_EQ(node->EntryAt(i).value_or(LogEntry{0, ""}).command, Cmd(i)) << i;
+  }
+  EXPECT_EQ(node->LastLogIndex(), 25U);
+  gate.ReleaseAll();
+  node->Stop();
+  Machine again;
+  auto reopened = Open(state, again, 5, again.Hooks());
+  EXPECT_GE(reopened->SnapshotIndex(), 5U);
+  EXPECT_EQ(reopened->LastLogIndex(), 25U);
+}
+
+TEST_F(RaftSnapshotTest, NoSecondCaptureWhileOneIsInFlightAndNextSnapshotFollowsAfterRelease) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  SnapGate gate;
+  auto node = GatedSingle(state, machine, 5, gate);
+  ASSERT_NE(node, nullptr);
+  GateGuard guard{gate};
+  ProposeRange(*node, 1, 5);
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+  ProposeRange(*node, 6, 55);
+  ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 55; }, 5s));
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(gate.captures.load(), 1);
+
+  gate.Release();
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 5; }));
+  ASSERT_TRUE(WaitFor([&] { return gate.captures.load() == 2; })) << "gate met again, no capture";
+  EXPECT_EQ(gate.Copies(), (std::vector<uint64_t>{5, 55}));
+  gate.Release();
+  EXPECT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 55; }));
+  EXPECT_EQ(ReadSnap(state).data, "55");
+  EXPECT_EQ(gate.captures.load(), 2);
+}
+
+TEST_F(RaftSnapshotTest, StopDuringInFlightSnapshotJoinsPromptlyAndRestartRecoversConsistently) {
+  fs::path state = dir_ / "n";
+  {
+    Machine machine;
+    SnapGate gate;
+    auto node = GatedSingle(state, machine, 5, gate);
+    ASSERT_NE(node, nullptr);
+    GateGuard guard{gate};
+    ProposeRange(*node, 1, 10);
+    ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+    ASSERT_TRUE(WaitFor([&] { return machine.AppliedCount() == 10; }, 5s));
+    auto start = std::chrono::steady_clock::now();
+    Joiner stopper(std::thread([&] { node->Stop(); }));
+    std::this_thread::sleep_for(100ms);
+    gate.ReleaseAll();
+    stopper.thread.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+  }
+  Machine machine;
+  auto node = Open(state, machine, 5, machine.Hooks());
+  uint64_t snap = node->SnapshotIndex();
+  EXPECT_TRUE(snap == 0 || snap == 5) << snap;  // the old or the new snapshot, never a mix
+  if (snap == 5) {
+    EXPECT_EQ(machine.Restored(), (std::vector<std::string>{"5"}));
+    EXPECT_EQ(ReadSnap(state).data, "5");
+  } else {
+    EXPECT_TRUE(machine.Restored().empty());
+  }
+  EXPECT_EQ(node->LastLogIndex(), 10U);
+  node->Start();
+  ASSERT_TRUE(WaitFor([&] { return node->GetRole() == Role::kLeader; }));
+  EXPECT_EQ(node->Propose(Cmd(11)).value_or(0), 11U);
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 11 - snap; }));
+  EXPECT_EQ(machine.Log().back(), (std::pair<uint64_t, std::string>{11, Cmd(11)}));
+}
+
+TEST_F(RaftSnapshotTest, InstallSnapshotDuringInFlightSnapshotWinsOverTheStaleOne) {
+  fs::path state = dir_ / "f";
+  Machine machine;
+  SnapGate gate;
+  SnapshotHooks hooks = machine.Hooks(false);
+  ASSERT_TRUE(SetCapture(hooks, machine, gate));
+  RaftConfig config{5s, 10s, 50ms};
+  config.snapshot_threshold = 10;
+  auto node = std::make_unique<RaftNode>(1, std::vector<int>{2, 3}, null_net_, state, config,
+                                         machine.Apply(), std::move(hooks));
+  node->Start();
+  GateGuard guard{gate};
+  Entries entries;
+  for (uint64_t i = 1; i <= 10; ++i) {
+    entries.push_back({3, Cmd(i)});
+  }
+  ASSERT_TRUE(node->HandleAppendEntries(AppendEntriesArgs{3, 2, 0, 0, entries, 10}).success);
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+  EXPECT_EQ(gate.Copies(), (std::vector<uint64_t>{10}));
+
+  InstallSnapshotArgs args{3, 2, 50, 3, 0, "50", true};
+  args.total_size = 2;
+  args.data_crc = kvstore::Crc32("50");
+  InstallSnapshotReply reply{0, false};
+  Joiner installer(std::thread([&] { reply = node->HandleInstallSnapshot(args); }));
+  // The install finishes while the stale index-10 serializer is still blocked.
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 50; }, 5s));
+  EXPECT_EQ(ReadSnap(state).last_index, 50U);
+  gate.Release();  // now the stale serializer finishes; a later one blocks again
+  installer.thread.join();
+  EXPECT_TRUE(reply.success);
+  // Entries 51..60 make a new snapshot due; its capture needs the snapshot thread to be idle, so
+  // once it happens the stale job is over and must not have written its file.
+  Entries tail;
+  for (uint64_t i = 51; i <= 60; ++i) {
+    tail.push_back({3, Cmd(i)});
+  }
+  ASSERT_TRUE(node->HandleAppendEntries(AppendEntriesArgs{3, 2, 50, 3, tail, 60}).success);
+  ASSERT_TRUE(WaitFor([&] { return gate.captures.load() == 2; }, 5s)) << "snapshot thread not idle";
+  EXPECT_EQ(gate.Copies(), (std::vector<uint64_t>{10, 60}));
+  EXPECT_EQ(node->SnapshotIndex(), 50U);
+  EXPECT_EQ(ReadSnap(state).last_index, 50U);
+  EXPECT_EQ(ReadSnap(state).data, "50");
+  EXPECT_EQ(node->CommitIndex(), 60U);
+  gate.Release();  // the fresh index-60 snapshot may land
+  ASSERT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 60; }, 5s));
+  node->Stop();
+  Machine again;
+  auto reopened = Open(state, again, 10, again.Hooks());
+  EXPECT_EQ(reopened->SnapshotIndex(), 60U);
+  EXPECT_EQ(again.Restored(), (std::vector<std::string>{"60"}));
+}
+
+// The serializer's captured copy is dead weight once serialize() has returned: it must be freed
+// before the file lock, the node mutex and the file write, not at the end of the job. The install's
+// `installed` hook holds the snapshot file lock (deterministically) while the stale job's
+// serializer returns, so the job is stuck right after serializing.
+TEST_F(RaftSnapshotTest, SnapshotJobReleasesTheCapturedCopyAfterSerializing) {
+  fs::path state = dir_ / "f";
+  Machine machine;
+  SnapGate gate;
+  auto sentinel = std::make_shared<int>(0);
+  std::weak_ptr<int> copy = sentinel;
+  std::atomic<bool> installed_entered{false};
+  std::atomic<bool> installed_release{false};
+  SnapshotHooks hooks = machine.Hooks(false);
+  hooks.capture = [&gate, &sentinel] {
+    std::shared_ptr<int> owned = std::move(sentinel);
+    return std::function<std::string()>([&gate, owned] { return gate.Serialize(10); });
+  };
+  hooks.installed = [&](uint64_t /*index*/) {
+    installed_entered = true;  // the applier holds the snapshot file lock until this returns
+    for (int i = 0; i < 30000 && !installed_release.load(); ++i) {
+      std::this_thread::sleep_for(1ms);
+    }
+  };
+  RaftConfig config{5s, 10s, 50ms};
+  config.snapshot_threshold = 10;
+  auto node = std::make_unique<RaftNode>(1, std::vector<int>{2, 3}, null_net_, state, config,
+                                         machine.Apply(), std::move(hooks));
+  node->Start();
+  GateGuard guard{gate};
+  struct Latch {
+    std::atomic<bool>& flag;
+    ~Latch() { flag = true; }
+  } latch{installed_release};
+  Entries entries;
+  for (uint64_t i = 1; i <= 10; ++i) {
+    entries.push_back({3, Cmd(i)});
+  }
+  ASSERT_TRUE(node->HandleAppendEntries(AppendEntriesArgs{3, 2, 0, 0, entries, 10}).success);
+  ASSERT_TRUE(WaitFor([&] { return gate.entered.load() == 1; })) << "capture never serialized";
+
+  InstallSnapshotArgs args{3, 2, 50, 3, 0, "50", true};
+  args.total_size = 2;
+  args.data_crc = kvstore::Crc32("50");
+  InstallSnapshotReply reply{0, false};
+  Joiner installer(std::thread([&] { reply = node->HandleInstallSnapshot(args); }));
+  ASSERT_TRUE(WaitFor([&] { return installed_entered.load(); }, 5s));
+  gate.ReleaseAll();  // serialize() returns; the job now waits for the file lock the install holds
+  EXPECT_TRUE(WaitFor([&] { return copy.expired(); }, 2s))
+      << "the captured copy outlives serialize()";
+  installed_release = true;
+  installer.thread.join();
+  EXPECT_TRUE(reply.success);
+  node->Stop();
+}
+
+TEST_F(RaftSnapshotTest, ThrowingSerializerIsNonFatalLogsOnceAndRetriesAfterTheGate) {
+  fs::path state = dir_ / "n";
+  Machine machine;
+  SnapGate gate;
+  gate.throws = true;
+  gate.ReleaseAll();
+  std::ostringstream captured;
+  std::streambuf* original = std::cerr.rdbuf(captured.rdbuf());
+  auto node = GatedSingle(state, machine, 5, gate);
+  if (node == nullptr) {
+    std::cerr.rdbuf(original);
+    return;
+  }
+  ProposeRange(*node, 1, 10);  // attempts at 5 and at 10
+  EXPECT_TRUE(WaitFor([&] { return machine.AppliedCount() == 10; }));
+  EXPECT_TRUE(WaitFor([&] { return gate.entered.load() == 2; }));
+  std::this_thread::sleep_for(100ms);
+  std::cerr.rdbuf(original);
+  std::string text = captured.str();
+  int lines = 0;
+  for (std::size_t at = text.find("raft: snapshot failed"); at != std::string::npos;
+       at = text.find("raft: snapshot failed", at + 1)) {
+    EXPECT_TRUE(at == 0 || text[at - 1] == '\n') << "must start a line";
+    ++lines;
+  }
+  EXPECT_EQ(lines, 1) << text;
+  EXPECT_EQ(gate.captures.load(), 2);  // not retried before another threshold of entries
+  EXPECT_EQ(node->SnapshotIndex(), 0U);
+  EXPECT_FALSE(fs::exists(SnapPath(state)));
+  EXPECT_EQ(node->GetRole(), Role::kLeader);
+
+  gate.throws = false;
+  ProposeRange(*node, 11, 15);
+  EXPECT_TRUE(WaitFor([&] { return node->SnapshotIndex() == 15; }));
+  EXPECT_EQ(gate.captures.load(), 3);
+  EXPECT_EQ(ReadSnap(state).data, "15");
 }
 
 // ---------------------------------------------------------------------------------------------
