@@ -1,0 +1,679 @@
+#include "kvstore/resharder.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "fake_admin.h"
+#include "kvstore/shard_map.h"
+#include "kvstore/slot_table.h"
+
+namespace {
+
+using fake::Call;
+using fake::FakeCluster;
+using fake::Fault;
+using kvstore::ReshardConfig;
+using kvstore::Resharder;
+using kvstore::SlotState;
+using Mode = Resharder::Mode;
+
+constexpr uint32_t kSlot = 5;  // owned by shard 0 of 2 or 3
+
+struct Crash {};
+
+// A 3-replica, `shards`-shard fake plus a Resharder factory. The after_step hook checks the
+// safety invariants after every step and can simulate a coordinator crash.
+class ReshardTest : public ::testing::Test {
+ protected:
+  void Init(uint32_t shards) {
+    fake_ = std::make_unique<FakeCluster>(shards);
+    config_.max_attempts = 6;
+    config_.backoff_min = std::chrono::milliseconds(1);
+    config_.backoff_max = std::chrono::milliseconds(2);
+    config_.page_bytes = 40;
+    config_.progress = [this](const std::string& line) { lines_.push_back(line); };
+    config_.after_step = [this](const std::string& step, uint32_t) {
+      steps_.push_back(step);
+      EXPECT_EQ(fake_->CheckInvariants(), "") << "after " << step;
+      if (step == crash_at_) {
+        throw Crash{};
+      }
+    };
+  }
+  void SetUp() override { Init(2); }
+
+  void SeedKeys(uint32_t shard, uint32_t slot, int n) {
+    int found = 0;
+    for (int i = 0; found < n; ++i) {
+      std::string key = "k" + std::to_string(i);
+      if (kvstore::SlotOf(key) == slot) {
+        fake_->Seed(shard, slot, key, "value-of-" + key);
+        ++found;
+      }
+    }
+  }
+
+  Resharder::Result Run(Mode mode, std::vector<uint32_t> slots, uint32_t from, uint32_t to) {
+    Resharder resharder(fake_->Map(), *fake_, config_);
+    return resharder.Run(mode, slots, from, to);
+  }
+
+  // Runs until the simulated crash at `step` (the run must not finish).
+  void CrashAt(const std::string& step, Mode mode = Mode::kMove, uint32_t from = 0,
+               uint32_t to = 1) {
+    crash_at_ = step;
+    EXPECT_THROW(Run(mode, {kSlot}, from, to), Crash);
+    crash_at_.clear();
+  }
+
+  std::size_t Index(const std::string& prefix) const {
+    for (std::size_t i = 0; i < fake_->log.size(); ++i) {
+      if (fake_->log[i].starts_with(prefix)) {
+        return i;
+      }
+    }
+    return fake_->log.size();
+  }
+  bool Sent(const std::string& prefix) const { return Index(prefix) < fake_->log.size(); }
+
+  // `from` serves nothing and stores nothing, `to` owns the slot and has every acked key.
+  void ExpectMoved(uint32_t from, uint32_t to, uint32_t slot = kSlot) {
+    EXPECT_EQ(fake_->Info(to, slot).state, SlotState::kOwned);
+    EXPECT_EQ(fake_->Info(from, slot).state, SlotState::kNotOwned);
+    EXPECT_EQ(fake_->Info(from, slot).owner, to);
+    EXPECT_EQ(fake_->Info(to, slot).ver, fake_->Info(from, slot).ver);
+    EXPECT_TRUE(fake_->At(from).data[slot].empty());
+    for (const auto& [key, value] : fake_->Acked()) {
+      if (kvstore::SlotOf(key) == slot) {
+        EXPECT_EQ(fake_->At(to).data[slot][key], value) << key;
+      }
+    }
+    EXPECT_EQ(fake_->CheckInvariants(), "");
+  }
+  // Both shards serve as before: `owner` owns and serves writes, `other` owns nothing of it.
+  void ExpectQuiet(uint32_t owner, uint32_t other, uint32_t slot = kSlot) {
+    EXPECT_EQ(fake_->Info(owner, slot).state, SlotState::kOwned);
+    EXPECT_EQ(fake_->At(owner).table.Serves(slot, true), kvstore::ServeResult::kServe);
+    EXPECT_EQ(fake_->Info(other, slot).state, SlotState::kNotOwned);
+    EXPECT_TRUE(fake_->At(other).data[slot].empty());
+    for (const auto& [key, value] : fake_->Acked()) {
+      if (kvstore::SlotOf(key) == slot) {
+        EXPECT_EQ(fake_->At(owner).data[slot][key], value) << key;
+      }
+    }
+  }
+  static bool Contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+  }
+
+  std::unique_ptr<FakeCluster> fake_;
+  ReshardConfig config_;
+  std::vector<std::string> lines_;
+  std::vector<std::string> steps_;
+  std::string crash_at_;
+};
+
+// ---- happy path ----
+
+TEST_F(ReshardTest, MovesASlotWithItsDataAndLeavesTheSourceEmptyAndUnowned) {
+  SeedKeys(0, kSlot, 20);
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+  EXPECT_EQ(fake_->Info(1, kSlot).ver, 2U);
+  EXPECT_EQ(fake_->At(1).data[kSlot].size(), 20U);
+  std::vector<std::string> expected = {"import-begin", "export-begin", "copy-page",     "copy",
+                                       "verify",       "handoff",      "import-commit", "purge"};
+  std::vector<std::string> distinct;
+  for (const auto& step : steps_) {
+    if (distinct.empty() || distinct.back() != step) {
+      distinct.push_back(step);
+    }
+  }
+  EXPECT_EQ(distinct, expected);
+  EXPECT_FALSE(lines_.empty());
+}
+
+TEST_F(ReshardTest, ProtocolOrderIsImportBeginExportBeginHandoffCommitPurge) {
+  SeedKeys(0, kSlot, 3);
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  std::vector<std::string> order = {"1 IMPORT_BEGIN", "0 EXPORT_BEGIN", "0 HANDOFF",
+                                    "1 IMPORT_COMMIT", "0 PURGE"};
+  for (std::size_t i = 1; i < order.size(); ++i) {
+    EXPECT_LT(Index(order[i - 1]), Index(order[i])) << order[i];
+  }
+  EXPECT_FALSE(Sent("0 EXPORT_ABORT"));
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+}
+
+TEST_F(ReshardTest, MovesSeveralSlotsAndStopsAtTheFirstFailure) {
+  SeedKeys(0, 5, 4);
+  SeedKeys(0, 6, 4);
+  ASSERT_TRUE(Run(Mode::kMove, {5, 6}, 0, 1).ok);
+  ExpectMoved(0, 1, 5);
+  ExpectMoved(0, 1, 6);
+  // slot 200 belongs to shard 1: moving it from shard 0 fails and slot 7 behind it is untouched
+  auto result = Run(Mode::kMove, {200, 7}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(fake_->Info(0, 7).state, SlotState::kOwned);
+  EXPECT_EQ(fake_->Info(1, 7).state, SlotState::kNotOwned);
+}
+
+TEST_F(ReshardTest, AnEmptySlotMoves) {
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, ProgressLinesNameTheSlotAndNeverContainAnything_ButSlotsAndShards) {
+  SeedKeys(0, kSlot, 3);
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  ASSERT_FALSE(lines_.empty());
+  for (const auto& line : lines_) {
+    EXPECT_TRUE(Contains(line, "slot 5")) << line;
+    EXPECT_FALSE(Contains(line, "value-of")) << line;
+  }
+}
+
+// ---- input validation ----
+
+struct BadInput {
+  std::vector<uint32_t> slots;
+  uint32_t from;
+  uint32_t to;
+};
+
+class ReshardValidationTest : public ReshardTest, public ::testing::WithParamInterface<BadInput> {};
+
+TEST_P(ReshardValidationTest, IsRefusedBeforeAnyRpc) {
+  for (Mode mode : {Mode::kMove, Mode::kResume, Mode::kAbort}) {
+    auto result = Run(mode, GetParam().slots, GetParam().from, GetParam().to);
+    EXPECT_FALSE(result.ok);
+    EXPECT_FALSE(result.error.empty());
+  }
+  EXPECT_TRUE(fake_->log.empty());
+  EXPECT_EQ(fake_->CheckInvariants(), "");
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kOwned);
+}
+
+INSTANTIATE_TEST_SUITE_P(Inputs, ReshardValidationTest,
+                         ::testing::Values(BadInput{{256}, 0, 1}, BadInput{{}, 0, 1},
+                                           BadInput{{5, 5}, 0, 1}, BadInput{{5}, 1, 1},
+                                           BadInput{{5}, 0, 2}, BadInput{{5}, 2, 1},
+                                           BadInput{{4294967295U}, 0, 1}));
+
+// ---- leader following and retries ----
+
+TEST_F(ReshardTest, FollowsNotLeaderRedirectsOnBothShards) {
+  fake_->At(0).leader = 2;
+  fake_->At(1).leader = 1;
+  SeedKeys(0, kSlot, 5);
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+  EXPECT_GT(fake_->not_leader_replies, 0);
+}
+
+TEST_F(ReshardTest, NeverSendsAnythingToALeaderHintOutsideTheShardSpec) {
+  fake_->At(0).leader = 2;
+  fake_->hint_override = "6.6.6.6:1";
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_EQ(fake_->unknown_endpoint_calls, 0);
+}
+
+struct FaultCase {
+  std::string kind;
+  Fault fault;
+};
+
+class ReshardTransientFaultTest : public ReshardTest,
+                                  public ::testing::WithParamInterface<FaultCase> {};
+
+TEST_P(ReshardTransientFaultTest, ASingleLostRequestOrReplyOfAnyCallStillConverges) {
+  SeedKeys(0, kSlot, 12);
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == GetParam().kind && call.nth == 1) {
+      return GetParam().fault;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+std::vector<FaultCase> AllFaultCases() {
+  std::vector<FaultCase> cases;
+  for (const char* kind : {"IMPORT_BEGIN", "EXPORT_BEGIN", "HANDOFF", "IMPORT_COMMIT", "PURGE",
+                           "ScanSlot", "SlotChecksum", "ImportBatch", "GetSlotMap"}) {
+    for (Fault fault : {Fault::kLoseRequest, Fault::kLoseReply, Fault::kDown}) {
+      cases.push_back({kind, fault});
+    }
+  }
+  return cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(Calls, ReshardTransientFaultTest, ::testing::ValuesIn(AllFaultCases()),
+                         [](const ::testing::TestParamInfo<FaultCase>& info) {
+                           return info.param.kind + "_" +
+                                  std::to_string(static_cast<int>(info.param.fault));
+                         });
+
+TEST_F(ReshardTest, RepliesLostForeverOnABeginStillProceedWhenAReReadShowsItApplied) {
+  for (const char* kind : {"IMPORT_BEGIN", "EXPORT_BEGIN"}) {
+    SCOPED_TRACE(kind);
+    Init(2);
+    fake_->fault = [&](const Call& call) {
+      if (call.kind == kind) {
+        return Fault::kLoseReply;
+      }
+      return Fault::kNone;
+    };
+    auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+    ASSERT_TRUE(result.ok) << result.error;
+    ExpectMoved(0, 1);
+  }
+}
+
+TEST_F(ReshardTest, EveryEndpointDownFailsWithoutChangingAnything) {
+  SeedKeys(0, kSlot, 3);
+  fake_->fault = [](const Call&) { return Fault::kDown; };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_FALSE(result.error.empty());
+  fake_->fault = nullptr;
+  ExpectQuiet(0, 1);
+  EXPECT_FALSE(Sent("0 EXPORT_BEGIN"));
+}
+
+TEST_F(ReshardTest, LaggingFollowersDoNotHideTheLeadersState) {
+  SeedKeys(0, kSlot, 5);
+  fake_->At(0).stale = fake_->At(0).table;
+  fake_->At(1).stale = fake_->At(1).table;
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+// ---- the point of no return ----
+
+TEST_F(ReshardTest, HandoffThatNeverGetsAnswerAndNeverAppliedAbortsTheSourceBeforeTheTarget) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "HANDOFF") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  fake_->fault = nullptr;
+  ExpectQuiet(0, 1);
+  EXPECT_LT(Index("0 EXPORT_ABORT"), Index("1 IMPORT_ABORT"));
+  EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
+  EXPECT_FALSE(Sent("0 PURGE"));
+  // the slot takes writes again, and a later move uses a higher ver and succeeds
+  for (int i = 0;; ++i) {
+    std::string key = "after" + std::to_string(i);
+    if (kvstore::SlotOf(key) == kSlot) {
+      EXPECT_EQ(fake_->ClientPut(0, key, "x"), kvstore::v1::OK);
+      EXPECT_EQ(fake_->ClientPut(1, key, "x"), kvstore::v1::WRONG_SHARD);
+      break;
+    }
+  }
+}
+
+TEST_F(ReshardTest, HandoffThatAppliedButWhoseRepliesAreLostRollsForwardAndNeverAbortsTheTarget) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "HANDOFF") {
+      return Fault::kLoseReply;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+  EXPECT_TRUE(Sent("1 IMPORT_COMMIT"));
+}
+
+TEST_F(ReshardTest, IfNeitherHandoffNorTheSourceAbortAnswersTheTargetIsLeftAlone) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "HANDOFF" || call.kind == "EXPORT_ABORT") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "resume")) << result.error;
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+  EXPECT_FALSE(Sent("1 IMPORT_COMMIT"));
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kExporting);
+  fake_->fault = nullptr;
+  auto resumed = Run(Mode::kResume, {kSlot}, 0, 1);
+  ASSERT_TRUE(resumed.ok) << resumed.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, CommitIsRetriedUntilItAppliesAndPurgeWaitsForItsConfirmation) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "IMPORT_COMMIT") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kHandedOff);
+  EXPECT_EQ(fake_->Info(1, kSlot).state, SlotState::kImporting);
+  EXPECT_FALSE(Sent("0 PURGE"));
+  EXPECT_FALSE(Sent("1 IMPORT_ABORT"));
+  EXPECT_FALSE(Sent("0 EXPORT_ABORT"));
+  fake_->fault = nullptr;
+  auto resumed = Run(Mode::kResume, {kSlot}, 0, 1);
+  ASSERT_TRUE(resumed.ok) << resumed.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, CommitAppliedWithAllRepliesLostIsConfirmedByReReadingBeforePurge) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "IMPORT_COMMIT") {
+      return Fault::kLoseReply;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, PurgeThatCannotBeConfirmedLeavesAResumableHandedOffSlot) {
+  SeedKeys(0, kSlot, 8);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "PURGE") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(fake_->Info(1, kSlot).state, SlotState::kOwned);
+  fake_->fault = nullptr;
+  ASSERT_TRUE(Run(Mode::kResume, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+}
+
+// ---- verification and rollback ----
+
+TEST_F(ReshardTest, ChecksumMismatchAbortsAndBothShardsServeAsBefore) {
+  SeedKeys(0, kSlot, 10);
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == "SlotChecksum" && call.nth == 1) {
+      fake_->At(1).data[kSlot].begin()->second = "corrupted";
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "checksum")) << result.error;
+  fake_->fault = nullptr;
+  ExpectQuiet(0, 1);
+  EXPECT_FALSE(Sent("0 HANDOFF"));
+  EXPECT_LT(Index("0 EXPORT_ABORT"), Index("1 IMPORT_ABORT"));
+  EXPECT_EQ(fake_->At(0).data[kSlot].size(), 10U);
+}
+
+TEST_F(ReshardTest, ChecksumCountMismatchAlsoAborts) {
+  SeedKeys(0, kSlot, 10);
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == "SlotChecksum" && call.nth == 1) {
+      fake_->At(1).data[kSlot].erase(fake_->At(1).data[kSlot].begin());
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  fake_->fault = nullptr;
+  ExpectQuiet(0, 1);
+}
+
+TEST_F(ReshardTest, AMovedSlotCanBeMovedAgainAfterARolledBackAttemptWithAHigherVer) {
+  SeedKeys(0, kSlot, 6);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "HANDOFF") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  ASSERT_FALSE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  fake_->fault = nullptr;
+  uint64_t after_abort = fake_->Info(0, kSlot).ver;
+  EXPECT_GT(after_abort, 1U);
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+  EXPECT_GT(fake_->Info(1, kSlot).ver, after_abort);
+}
+
+TEST_F(ReshardTest, TargetLeaderChangeDuringTheCopyIsFollowedAndTheCopyStillVerifies) {
+  SeedKeys(0, kSlot, 30);
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == "ImportBatch" && call.nth == 3) {
+      fake_->At(1).leader = 2;
+      return Fault::kLoseReply;
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+  EXPECT_GT(fake_->not_leader_replies, 0);
+}
+
+TEST_F(ReshardTest, ABatchTheTargetRefusesAbortsTheMove) {
+  SeedKeys(0, kSlot, 10);
+  fake_->fault = [&](const Call& call) {
+    if (call.kind == "ImportBatch" && call.nth == 2) {
+      fake_->Direct(1, kvstore::SlotCommand::kImportAbort, kSlot, 0, 2);
+    }
+    return Fault::kNone;
+  };
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  fake_->fault = nullptr;
+  ExpectQuiet(0, 1);
+}
+
+// ---- crash at every step, then resume or abort from the tables alone ----
+
+class ReshardCrashTest : public ReshardTest, public ::testing::WithParamInterface<std::string> {};
+
+TEST_P(ReshardCrashTest, ResumeAfterACrashAfterThisStepConverges) {
+  SeedKeys(0, kSlot, 12);
+  CrashAt(GetParam());
+  EXPECT_EQ(fake_->CheckInvariants(), "");
+  auto result = Run(Mode::kResume, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_P(ReshardCrashTest, ResumeIsIdempotentOnceDone) {
+  SeedKeys(0, kSlot, 4);
+  CrashAt(GetParam());
+  ASSERT_TRUE(Run(Mode::kResume, {kSlot}, 0, 1).ok);
+  auto again = Run(Mode::kResume, {kSlot}, 0, 1);
+  EXPECT_TRUE(again.ok) << again.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_P(ReshardCrashTest, AbortBeforeTheHandoffRestoresBothShardsAndAfterItIsRefused) {
+  SeedKeys(0, kSlot, 12);
+  std::string step = GetParam();
+  CrashAt(step);
+  bool past = step == "handoff" || step == "import-commit" || step == "purge";
+  auto result = Run(Mode::kAbort, {kSlot}, 0, 1);
+  if (past) {
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(Contains(result.error, "resume")) << result.error;
+    EXPECT_NE(fake_->Info(0, kSlot).state, SlotState::kOwned);
+    ASSERT_TRUE(Run(Mode::kResume, {kSlot}, 0, 1).ok);
+    ExpectMoved(0, 1);
+    return;
+  }
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectQuiet(0, 1);
+  // and a fresh move works afterwards
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+}
+
+TEST_P(ReshardCrashTest, ANewMoveRefusesWhileAnAttemptIsInProgress) {
+  std::string step = GetParam();
+  if (step == "purge") {
+    GTEST_SKIP() << "nothing in progress after the last step";
+  }
+  SeedKeys(0, kSlot, 4);
+  CrashAt(step);
+  std::string log_before = std::to_string(fake_->log.size());
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(Contains(result.error, "resume")) << result.error;
+  EXPECT_EQ(std::to_string(fake_->log.size()), log_before);  // no command was sent
+}
+
+INSTANTIATE_TEST_SUITE_P(Steps, ReshardCrashTest,
+                         ::testing::Values("import-begin", "export-begin", "copy-page", "copy",
+                                           "verify", "handoff", "import-commit", "purge"));
+
+TEST_F(ReshardTest, CrashesDuringARollbackAreFinishedByAbort) {
+  SeedKeys(0, kSlot, 6);
+  fake_->fault = [](const Call& call) {
+    if (call.kind == "HANDOFF") {
+      return Fault::kLoseRequest;
+    }
+    return Fault::kNone;
+  };
+  for (const char* step : {"abort-source", "abort-target"}) {
+    SCOPED_TRACE(step);
+    Init(2);
+    SeedKeys(0, kSlot, 6);
+    fake_->fault = [](const Call& call) {
+      if (call.kind == "HANDOFF") {
+        return Fault::kLoseRequest;
+      }
+      return Fault::kNone;
+    };
+    crash_at_ = step;
+    EXPECT_THROW(Run(Mode::kMove, {kSlot}, 0, 1), Crash);
+    crash_at_.clear();
+    fake_->fault = nullptr;
+    ASSERT_TRUE(Run(Mode::kAbort, {kSlot}, 0, 1).ok);
+    ExpectQuiet(0, 1);
+    ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+    ExpectMoved(0, 1);
+  }
+}
+
+// ---- recovery decisions come from the tables ----
+
+TEST_F(ReshardTest, ResumeRefusesAnAttemptTowardsAnotherShard) {
+  Init(3);
+  SeedKeys(0, kSlot, 4);
+  CrashAt("export-begin", Mode::kMove, 0, 2);
+  auto log_size = fake_->log.size();
+  auto result = Run(Mode::kResume, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(fake_->log.size(), log_size);
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kExporting);
+  EXPECT_EQ(fake_->Info(0, kSlot).peer, 2U);
+  auto abort = Run(Mode::kAbort, {kSlot}, 0, 1);
+  EXPECT_FALSE(abort.ok);
+  EXPECT_EQ(fake_->Info(0, kSlot).state, SlotState::kExporting);
+}
+
+TEST_F(ReshardTest, ResumeRollsBackAnExportWhoseTargetWasAbortedAndStartsOver) {
+  SeedKeys(0, kSlot, 6);
+  CrashAt("export-begin");
+  fake_->Direct(1, kvstore::SlotCommand::kImportAbort, kSlot, 0, 2);
+  auto result = Run(Mode::kResume, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+  EXPECT_TRUE(Sent("0 EXPORT_ABORT"));
+}
+
+TEST_F(ReshardTest, ResumeAbortsAStaleImportOfAnOlderAttemptAndStartsOver) {
+  SeedKeys(0, kSlot, 6);
+  CrashAt("import-begin");
+  fake_->Direct(0, kvstore::SlotCommand::kExportBegin, kSlot, 1, 2);
+  fake_->Direct(0, kvstore::SlotCommand::kExportAbort, kSlot, 0, 2);
+  auto result = Run(Mode::kResume, {kSlot}, 0, 1);
+  ASSERT_TRUE(result.ok) << result.error;
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, ARunAfterTheMoveIsDoneIsAnErrorForMoveAndOkForResume) {
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  EXPECT_FALSE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  EXPECT_TRUE(Run(Mode::kResume, {kSlot}, 0, 1).ok);
+  EXPECT_TRUE(Run(Mode::kAbort, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+}
+
+TEST_F(ReshardTest, ASourceThatDoesNotOwnTheSlotIsRefused) {
+  auto result = Run(Mode::kMove, {200}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_TRUE(fake_->log.empty());
+}
+
+TEST_F(ReshardTest, ATargetThatAlreadyOwnsTheSlotIsRefused) {
+  fake_->Direct(1, kvstore::SlotCommand::kImportBegin, kSlot, 0, 2);
+  fake_->Direct(1, kvstore::SlotCommand::kImportCommit, kSlot, 0, 2);
+  auto result = Run(Mode::kMove, {kSlot}, 0, 1);
+  EXPECT_FALSE(result.ok);
+  EXPECT_FALSE(Sent("0 EXPORT_BEGIN"));
+}
+
+// ---- three shards ----
+
+TEST_F(ReshardTest, MovesChainAcrossThreeShardsAndBackWithGrowingVersions) {
+  Init(3);
+  SeedKeys(0, kSlot, 15);
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 1).ok);
+  ExpectMoved(0, 1);
+  uint64_t v1 = fake_->Info(1, kSlot).ver;
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 1, 2).ok);
+  ExpectMoved(1, 2);
+  uint64_t v2 = fake_->Info(2, kSlot).ver;
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 2, 0).ok);
+  ExpectMoved(2, 0);
+  uint64_t v3 = fake_->Info(0, kSlot).ver;
+  EXPECT_LT(v1, v2);
+  EXPECT_LT(v2, v3);
+  EXPECT_EQ(fake_->At(0).data[kSlot].size(), 15U);
+  // and 0 -> 2 skipping the shard that holds an old record of the slot
+  ASSERT_TRUE(Run(Mode::kMove, {kSlot}, 0, 2).ok);
+  ExpectMoved(0, 2);
+}
+
+TEST_F(ReshardTest, IndependentMovesOfDifferentSlotsBetweenDifferentPairs) {
+  Init(3);
+  SeedKeys(0, 5, 6);
+  SeedKeys(1, 100, 6);
+  ASSERT_TRUE(Run(Mode::kMove, {5}, 0, 2).ok);
+  ASSERT_TRUE(Run(Mode::kMove, {100}, 1, 2).ok);
+  ExpectMoved(0, 2, 5);
+  ExpectMoved(1, 2, 100);
+}
+
+}  // namespace

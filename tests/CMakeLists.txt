@@ -1,6 +1,6 @@
 add_executable(kvstore_tests version_test.cpp kv_store_test.cpp thread_pool_test.cpp
     wal_test.cpp durable_kv_store_test.cpp raft_election_test.cpp
-    raft_replication_test.cpp raft_snapshot_test.cpp raft_install_snapshot_test.cpp raft_read_test.cpp raft_prevote_test.cpp kv_snapshot_test.cpp shard_map_test.cpp kv_slot_test.cpp slot_table_test.cpp admin_token_test.cpp)
+    raft_replication_test.cpp raft_snapshot_test.cpp raft_install_snapshot_test.cpp raft_read_test.cpp raft_prevote_test.cpp kv_snapshot_test.cpp shard_map_test.cpp kv_slot_test.cpp slot_table_test.cpp admin_token_test.cpp resharder_test.cpp)
 target_link_libraries(kvstore_tests PRIVATE kvstore_core GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(kvstore_tests)
@@ -71,3 +71,14 @@ target_compile_definitions(metrics_ctl_tests PRIVATE KVSERVER_BINARY="$<TARGET_F
                                                      KVCTL_BINARY="$<TARGET_FILE:kvctl>")
 add_dependencies(metrics_ctl_tests kvserver kvctl)
 gtest_discover_tests(metrics_ctl_tests PROPERTIES TIMEOUT 180)
+
+add_executable(resharder_cluster_tests resharder_cluster_test.cpp)
+target_link_libraries(resharder_cluster_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(resharder_cluster_tests PROPERTIES TIMEOUT 300)
+
+add_executable(reshard_ctl_tests reshard_ctl_test.cpp)
+target_link_libraries(reshard_ctl_tests PRIVATE kvstore_core GTest::gtest_main)
+target_compile_definitions(reshard_ctl_tests PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>"
+                                                     KVCTL_BINARY="$<TARGET_FILE:kvctl>")
+add_dependencies(reshard_ctl_tests kvserver kvctl)
+gtest_discover_tests(reshard_ctl_tests PROPERTIES TIMEOUT 300)
