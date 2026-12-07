@@ -1,4 +1,4 @@
-# Development setup only: two shards of three nodes each (see README, Sharding). Same
+# Development setup only: two shards of three nodes each (see docs/REFERENCE.md, Sharding). Same
 # caveats as docker-compose.yml: no TLS or authentication, host ports bound to 127.0.0.1.
 # Node ids only need to be unique inside one shard. Do not run it next to docker-compose.yml
 # (both use host ports 50051 to 50053).
