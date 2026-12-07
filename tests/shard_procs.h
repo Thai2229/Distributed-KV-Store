@@ -74,6 +74,9 @@ class ShardProcesses {
     return spec;
   }
 
+  // Passed to every kvserver as --admin-token-file when non-empty (set before Start()).
+  std::string admin_token_file;
+
   void Start() {
     for (int s = 0; s < shards_; ++s) {
       for (int n = 0; n < nodes_; ++n) {
@@ -194,6 +197,10 @@ class ShardProcesses {
                                      std::to_string(shard),
                                      "--shard-count",
                                      std::to_string(shards_)};
+    if (!admin_token_file.empty()) {
+      args.push_back("--admin-token-file");
+      args.push_back(admin_token_file);
+    }
     pid_t pid = fork();
     if (pid == 0) {
       std::vector<char*> argv;
