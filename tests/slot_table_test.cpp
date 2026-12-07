@@ -148,6 +148,21 @@ TEST(SlotTable, InitWithNoOwnedSlotIsValid) {
   }
 }
 
+TEST(SlotTable, CommandsWithAVerAboveTheCeilingAreIgnored) {
+  for (Kind kind : kAllKinds) {
+    if (kind == Kind::kInit) {
+      continue;
+    }
+    for (uint32_t slot : {kOwnedSlot, kNotOwnedSlot}) {
+      SlotTable table = MakeTable(kSelf);
+      std::string before = table.Serialize();
+      EXPECT_FALSE(IsApplied(table, Cmd(kind, slot, kThird, SlotTable::kMaxSlotVer + 1)));
+      EXPECT_FALSE(IsApplied(table, Cmd(kind, slot, kThird, ~uint64_t{0})));
+      EXPECT_EQ(table.Serialize(), before);
+    }
+  }
+}
+
 TEST(SlotTable, InitOnlyOnceAndOnlyWellFormed) {
   SlotTable table = MakeTable(kSelf);
   std::string before = table.Serialize();

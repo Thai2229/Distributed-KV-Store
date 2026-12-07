@@ -171,6 +171,7 @@ ApplyResult SlotTable::Apply(const SlotCommand& cmd) {
     return ApplyResult::kApplied;
   }
   if (static_cast<uint8_t>(cmd.kind) > kMaxKind || cmd.slot >= kSlots || cmd.ver == 0 ||
+      cmd.ver > kMaxSlotVer ||
       (UsesPeer(cmd.kind) && (cmd.peer == self_ || cmd.peer >= kMaxShards))) {
     return ApplyResult::kIgnored;
   }

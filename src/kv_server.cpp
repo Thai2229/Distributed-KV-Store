@@ -211,7 +211,7 @@ const char* KindName(SlotCommand::Kind kind) {
 }
 
 // A move's ver counts moves of one slot: anything above this is a client bug.
-constexpr uint64_t kMaxAdminVer = uint64_t{1} << 40;
+constexpr uint64_t kMaxAdminVer = SlotTable::kMaxSlotVer;
 constexpr int kMaxDeniedLogsPerSecond = 10;
 
 // What applying one slot entry (SlotCommand or IMPORT_DATA) did, for the admin call waiting on it.

@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
@@ -20,17 +19,23 @@
 #include "kvstore/sharded_client.h"
 #include "net_util.h"
 #include "shard_procs.h"
+#include "token_util.h"
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
 namespace {
 
-constexpr const char* kToken = "load-test-admin-token-7781";
 constexpr int kWriters = 4;
 constexpr const char* kMovedSlots = "96-127";  // all of them start on shard 0
 constexpr uint32_t kFirstMoved = 96;
 constexpr uint32_t kLastMoved = 127;
+constexpr int kHotKeys = 6;
+
+bool InMovedRange(const std::string& key) {
+  uint32_t slot = kvstore::SlotOf(key);
+  return slot >= kFirstMoved && slot <= kLastMoved;
+}
 
 // 2 shards x 3 real kvserver processes with an admin token file (mode 0400 in a private temp dir),
 // N writer threads using the routing ShardedClient, and `kvctl reshard` moving slots underneath.
@@ -43,11 +48,7 @@ class ReshardLoadTest : public ::testing::Test {
     fs::create_directories(dir_);
     chmod(dir_.c_str(), 0700);
     token_file_ = (dir_ / "admin_token").string();
-    {
-      std::ofstream out(token_file_);
-      out << kToken << "\n";
-    }
-    chmod(token_file_.c_str(), 0400);
+    WriteTokenFile(token_file_, RandomToken(), 0400);
     procs_ = std::make_unique<ShardProcesses>(2, 3);
     procs_->admin_token_file = token_file_;
     procs_->Start();
@@ -72,9 +73,11 @@ class ReshardLoadTest : public ::testing::Test {
   // operations acknowledged while `during` was running. `deleting` makes every odd key be put and
   // then deleted.
   struct Outcome {
-    std::map<std::string, std::string> live;  // acked puts whose key was never deleted
-    std::set<std::string> deleted;            // acked put followed by an acked delete
-    int acked_during = 0;
+    std::map<std::string, std::string> live;       // acked puts whose key was never deleted
+    std::set<std::string> deleted;                 // acked put followed by an acked delete
+    std::map<std::string, std::string> hot;        // last acked value of each rewritten key
+    std::map<std::string, std::string> hot_maybe;  // a later overwrite that may have applied
+    int acked_during = 0;                          // acked puts of moved-range keys in the window
   };
   template <class During>
   Outcome RunWriters(bool deleting, During during) {
@@ -94,16 +97,13 @@ class ReshardLoadTest : public ::testing::Test {
             continue;  // not acknowledged: nothing is promised about this key
           }
           mine.live[key] = value;
-          if (moving.load()) {
+          if (moving.load() && InMovedRange(key)) {
             ++acked_during;
           }
           if (deleting && i % 2 == 1) {
             if (client_->Delete(key).ok) {
               mine.live.erase(key);
               mine.deleted.insert(key);
-              if (moving.load()) {
-                ++acked_during;
-              }
             } else {
               mine.live.erase(key);  // delete outcome unknown: the key may be either way
             }
@@ -111,6 +111,31 @@ class ReshardLoadTest : public ::testing::Test {
         }
       });
     }
+    // One thread keeps overwriting a few keys of the moved range.
+    std::vector<std::string> hot_keys;
+    for (int i = 0; static_cast<int>(hot_keys.size()) < kHotKeys; ++i) {
+      std::string key = "hot-" + std::to_string(i);
+      if (InMovedRange(key)) {
+        hot_keys.push_back(key);
+      }
+    }
+    Outcome hot_part;
+    threads.emplace_back([&] {
+      for (int round = 0; !stop.load(); ++round) {
+        for (const auto& key : hot_keys) {
+          std::string value = "round-" + std::to_string(round);
+          if (client_->Put(key, value).ok) {
+            hot_part.hot[key] = value;
+            hot_part.hot_maybe.erase(key);
+            if (moving.load()) {
+              ++acked_during;
+            }
+          } else {
+            hot_part.hot_maybe[key] = value;  // timed out or refused: either value is legal
+          }
+        }
+      }
+    });
     std::this_thread::sleep_for(500ms);  // traffic is flowing before the move starts
     moving = true;
     during();
@@ -125,6 +150,8 @@ class ReshardLoadTest : public ::testing::Test {
       all.live.insert(part.live.begin(), part.live.end());
       all.deleted.insert(part.deleted.begin(), part.deleted.end());
     }
+    all.hot = hot_part.hot;
+    all.hot_maybe = hot_part.hot_maybe;
     all.acked_during = acked_during.load();
     return all;
   }
@@ -147,6 +174,18 @@ class ReshardLoadTest : public ::testing::Test {
         EXPECT_TRUE(refused.wrong_shard) << key;
       }
     }
+    for (const auto& [key, value] : outcome.hot) {
+      auto got = client_->Get(key);
+      ASSERT_TRUE(got.ok) << key << ": " << got.error;
+      ASSERT_TRUE(got.found) << key;
+      auto maybe = outcome.hot_maybe.find(key);
+      bool legal = got.value == value;
+      if (maybe != outcome.hot_maybe.end()) {
+        legal = legal || got.value == maybe->second;
+      }
+      EXPECT_TRUE(legal) << key << " holds " << got.value << ", last acked " << value;
+    }
+    EXPECT_EQ(outcome.hot.size(), static_cast<std::size_t>(kHotKeys));
     for (const auto& key : outcome.deleted) {
       auto got = client_->Get(key);
       ASSERT_TRUE(got.ok) << key << ": " << got.error;
@@ -168,7 +207,7 @@ TEST_F(ReshardLoadTest, AckedWritesSurviveMovingSlotsOutAndBackUnderLoad) {
     auto back = Move(kMovedSlots, 1, 0);
     EXPECT_EQ(back.exit_code, 0) << back.err;
   });
-  EXPECT_GT(outcome.acked_during, 50) << "the moves did not overlap enough traffic";
+  EXPECT_GT(outcome.acked_during, 10) << "the moves did not overlap enough writes to moved slots";
   EXPECT_GT(outcome.live.size(), 200U);
   // The slots are back on shard 0, so shard 1 is the former owner.
   Verify(outcome, 1);
@@ -179,7 +218,7 @@ TEST_F(ReshardLoadTest, AckedDeletesStayDeletedWhileSlotsMove) {
     auto out = Move(kMovedSlots, 0, 1);
     EXPECT_EQ(out.exit_code, 0) << out.err;
   });
-  EXPECT_GT(outcome.acked_during, 50) << "the move did not overlap enough traffic";
+  EXPECT_GT(outcome.acked_during, 10) << "the move did not overlap enough writes to moved slots";
   EXPECT_GT(outcome.deleted.size(), 50U);
   Verify(outcome, 0);
 }
