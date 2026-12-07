@@ -61,6 +61,9 @@ enum class ServeResult : uint8_t { kServe, kWrongShard, kMigrating, kUninitializ
 class SlotTable {
  public:
   static constexpr uint32_t kMaxShards = 64;
+  // Highest slot ver Apply accepts. A move's ver counts moves of one slot, so a command above
+  // this is forged or corrupt and is ignored on every replica (deterministic).
+  static constexpr uint64_t kMaxSlotVer = uint64_t{1} << 40;
 
   // Throws std::invalid_argument if self_shard >= kMaxShards.
   explicit SlotTable(uint32_t self_shard);

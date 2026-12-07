@@ -1,2 +1,6 @@
 build
 .git
+admin_token
+**/admin_token
+secrets/
+**/secrets/

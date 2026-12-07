@@ -5,7 +5,6 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,12 +13,11 @@
 #include "kvstore/shard_map.h"
 #include "net_util.h"
 #include "shard_procs.h"
+#include "token_util.h"
 
 namespace fs = std::filesystem;
 
 namespace {
-
-constexpr const char* kToken = "ctl-reshard-secret-token-42";
 
 // 2 shards x 3 real kvserver processes with admin enabled, driven only through kvctl.
 class ReshardCtlTest : public ::testing::Test {
@@ -29,8 +27,10 @@ class ReshardCtlTest : public ::testing::Test {
     dir_ = fs::temp_directory_path() /
            ("kvstore_reshardctl_" + std::to_string(getpid()) + "_" + std::to_string(counter++));
     fs::create_directories(dir_);
+    chmod(dir_.c_str(), 0700);
+    token_ = RandomToken();
     token_file_ = (dir_ / "token").string();
-    WriteToken(token_file_, kToken, 0600);
+    WriteTokenFile(token_file_, token_, 0400);
     procs_ = std::make_unique<ShardProcesses>(2, 3);
     procs_->admin_token_file = token_file_;
     procs_->Start();
@@ -42,14 +42,6 @@ class ReshardCtlTest : public ::testing::Test {
     procs_.reset();
     std::error_code ignored;
     fs::remove_all(dir_, ignored);
-  }
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): (path, token)
-  static void WriteToken(const std::string& path, const std::string& token, mode_t mode) {
-    {
-      std::ofstream out(path);
-      out << token << "\n";
-    }
-    chmod(path.c_str(), mode);
   }
   CtlResult Reshard(std::vector<std::string> tail, const std::string& token_file = "") {
     std::vector<std::string> args = {"--shards", procs_->Spec(),       "--timeout-ms",
@@ -71,11 +63,12 @@ class ReshardCtlTest : public ::testing::Test {
     std::string key = ShardProcesses::KeyForShard(*map_, 0, prefix, 0);
     return {kvstore::SlotOf(key), key};
   }
-  static bool Leaks(const CtlResult& r) {
-    return r.out.find(kToken) != std::string::npos || r.err.find(kToken) != std::string::npos;
+  bool Leaks(const CtlResult& r) const {
+    return r.out.find(token_) != std::string::npos || r.err.find(token_) != std::string::npos;
   }
 
   fs::path dir_;
+  std::string token_;
   std::string token_file_;
   std::unique_ptr<ShardProcesses> procs_;
   std::unique_ptr<kvstore::ShardMap> map_;
@@ -134,7 +127,7 @@ TEST_F(ReshardCtlTest, BadArgumentsAreUsageErrorsWithExitCode2AndNeverEchoTheTok
 TEST_F(ReshardCtlTest, TokenFileProblemsAreUsageErrorsAndNeverPrintTheToken) {
   std::vector<std::string> tail = {"--slots", "5", "--from", "0", "--to", "1"};
   std::string loose = (dir_ / "loose").string();
-  WriteToken(loose, kToken, 0644);
+  WriteTokenFile(loose, token_, 0644);
   auto world_readable = Reshard(tail, loose);
   EXPECT_EQ(world_readable.exit_code, 2);
   EXPECT_FALSE(Leaks(world_readable));
@@ -152,12 +145,13 @@ TEST_F(ReshardCtlTest, TokenFileProblemsAreUsageErrorsAndNeverPrintTheToken) {
 
 TEST_F(ReshardCtlTest, AWrongTokenFailsWithExitCode1AndMovesNothing) {
   std::string wrong = (dir_ / "wrong").string();
-  WriteToken(wrong, "some-other-token-value", 0600);
+  std::string other = RandomToken();
+  WriteTokenFile(wrong, other, 0600);
   auto result = Reshard({"--slots", "5", "--from", "0", "--to", "1"}, wrong);
   EXPECT_EQ(result.exit_code, 1);
   EXPECT_FALSE(Leaks(result));
-  EXPECT_EQ(result.err.find("some-other-token-value"), std::string::npos);
-  EXPECT_EQ(result.out.find("some-other-token-value"), std::string::npos);
+  EXPECT_EQ(result.err.find(other), std::string::npos);
+  EXPECT_EQ(result.out.find(other), std::string::npos);
   // slot 5 still works on shard 0
   std::string key = ShardProcesses::KeyForShard(*map_, 0, "still", 0);
   EXPECT_EQ(RunCtl({"--shards", procs_->Spec(), "put", key, "1"}).exit_code, 0);

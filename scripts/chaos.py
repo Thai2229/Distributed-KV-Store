@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash, snapshot catch-up, 2 shards."""
+"""Chaos test: 3 local kvserver processes, leader kill, rejoin, full-cluster crash, snapshot catch-up, 2 shards,
+live resharding under node kills and coordinator kills."""
 import argparse
+import os
+import random
 import re
+import secrets
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from itertools import count
+from concurrent.futures import ThreadPoolExecutor
+from itertools import count, islice
 from pathlib import Path
 
 LINE = re.compile(r"^(\S+) node=(\d+) role=(\w+) term=(\d+) leader=(\S+)")
@@ -58,8 +64,9 @@ def free_ports(n: int) -> list[int]:
 
 
 class Cluster:
-    def __init__(self, build: Path, root: Path, snapshot_threshold: int = 0, shard: int = -1) -> None:
-        self.build, self.root, self.snap_at, self.shard = build, root, snapshot_threshold, shard
+    def __init__(self, build: Path, root: Path, snapshot_threshold: int = 0, shard: int = -1,
+                 token: Path | None = None) -> None:
+        self.build, self.root, self.snap_at, self.shard, self.token = build, root, snapshot_threshold, shard, token
         self.ports = dict(zip((1, 2, 3), free_ports(3)))
 
     def ep(self, *ids: int) -> str:
@@ -71,6 +78,8 @@ class Cluster:
         extra = ["--snapshot-threshold", str(self.snap_at)] if self.snap_at else []
         if self.shard >= 0:
             extra += ["--shard-id", str(self.shard), "--shard-count", "2"]
+        if self.token:
+            extra += ["--admin-token-file", str(self.token)]
         procs[self.pk(i)] = subprocess.Popen(
             [str(self.build / "kvserver"), "--id", str(i), "--listen", f"127.0.0.1:{self.ports[i]}",
              "--data-dir", str(self.root / f"data{i}"), "--peers", peers, *extra],
@@ -88,7 +97,7 @@ class Cluster:
             r = subprocess.run([str(self.build / "kvctl"), flag, eps, "--timeout-ms", "2000", *args],
                                capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
-            return 3, ""
+            return 124, ""  # not kvctl's own exit code 3 (key not found)
         if err:
             return r.returncode, r.stderr.strip()
         return r.returncode, r.stdout.strip()
@@ -251,10 +260,213 @@ def sharded_phase(build: Path, root: Path, n: int) -> None:
     check("14b all keys durable after full crash", cl[0].wait(20, lambda: cl[0].readable(spec, data, "--shards")))
 
 
+SLOTS = range(64, 128)  # slots moved 0 -> 1 and back; every one of them holds seeded keys
+
+
+def slot_keys() -> dict[int, str]:
+    """One key per slot, so every slot can be probed and seeded."""
+    keys: dict[int, str] = {}
+    for i in count():
+        keys.setdefault(slot_of(f"probe-{i}"), f"probe-{i}")
+        if len(keys) == 256:
+            return keys
+    return keys
+
+
+class Writer(threading.Thread):
+    """Puts unique keys through kvctl --shards and records every put that exited 0."""
+
+    def __init__(self, c: Cluster, spec: str) -> None:
+        super().__init__(daemon=True)
+        self.c, self.spec, self.acked, self.moved_acks = c, spec, {}, 0
+        self.halt = threading.Event()
+
+    def run(self) -> None:
+        for i in count():
+            if self.halt.is_set():
+                return
+            if self.c.ctl(self.spec, "put", f"rs-{i}", f"val-{i}", flag="--shards")[0] == 0:
+                self.acked[f"rs-{i}"] = f"val-{i}"
+                self.moved_acks += slot_of(f"rs-{i}") in SLOTS
+
+
+class HotWriter(Writer):
+    """Rewrites a few keys of the moved slots. `acked` holds the last acked value of each key and
+    `maybe` a later overwrite that failed and may still have applied."""
+
+    def __init__(self, c: Cluster, spec: str) -> None:
+        super().__init__(c, spec)
+        self.keys = list(islice((k for k in (f"hot-{i}" for i in count()) if slot_of(k) in SLOTS), 6))
+        self.maybe: dict[str, str] = {}
+
+    def run(self) -> None:
+        for rounds in count():
+            for key in self.keys:
+                if self.halt.is_set():
+                    return
+                value = f"round-{rounds}"
+                if self.c.ctl(self.spec, "put", key, value, flag="--shards")[0] == 0:
+                    self.acked[key] = value
+                    self.maybe.pop(key, None)
+                    self.moved_acks += 1
+                else:
+                    self.maybe[key] = value
+
+
+def owns(c: Cluster, key: str) -> int:
+    """1 if the shard serves the key (found, or a genuine not-found), 0 if it answers the wrong shard
+    error, -1 if neither settles in time (timeout, no leader, MIGRATING)."""
+    res = [0]
+
+    def settled() -> bool:
+        rc, msg = c.ctl(c.ep(), "get", key, err=True)
+        if rc in (0, 3):
+            res[0] = 1
+        elif rc == 1 and "wrong shard" in msg:
+            res[0] = 0
+        else:
+            return False
+        return True
+
+    return res[0] if c.wait(15, settled) else -1
+
+
+def slot_owners(cl: list[Cluster], keys: dict[int, str]) -> dict[int, list[int]]:
+    """Per slot the shards that serve it; -1 stands for a shard that gave no clear answer."""
+    def one(slot_key: tuple[int, str]) -> tuple[int, list[int]]:
+        answers = [owns(c, slot_key[1]) for c in cl]
+        return slot_key[0], [-1 if a < 0 else s for s, a in enumerate(answers) if a != 0]
+
+    with ThreadPoolExecutor(8) as pool:
+        return dict(pool.map(one, keys.items()))
+
+
+def chaos_tick(cl: list[Cluster], src: int, dst: int, rng: random.Random, down: dict[int, int]) -> int:
+    """Restart a downed node or SIGKILL one (source leader, target leader or random); one per shard."""
+    for s, node in list(down.items()):
+        if rng.random() < 0.5:
+            cl[s].start(node)
+            del down[s]
+            return 0
+    pick = rng.choice(["src", "dst", "any"])
+    shard = {"src": src, "dst": dst}.get(pick, rng.choice((src, dst)))
+    if shard in down:
+        return 0
+    node = 0
+    if pick != "any":
+        node = cl[shard].leader(cl[shard].ep())
+    node = node or rng.choice(list(cl[shard].ports))
+    cl[shard].kill(node)
+    down[shard] = node
+    return 1
+
+
+def chaos_move(cl: list[Cluster], spec: str, token: Path, src: int, dst: int, rng: random.Random,
+               force_kill: bool) -> tuple[bool, int, int]:
+    """kvctl reshard of SLOTS from src to dst while nodes die; a killed coordinator is rerun with --resume."""
+    base = [str(cl[0].build / "kvctl"), "--shards", spec, "--timeout-ms", "2000", "--admin-token-file",
+            str(token), "reshard", "--slots", f"{SLOTS[0]}-{SLOTS[-1]}", "--from", str(src), "--to", str(dst)]
+    down: dict[int, int] = {}
+    node_kills = coord_kills = 0
+    end = time.monotonic() + 150
+    done = resume = False
+    with open(cl[0].root / "kvctl-reshard.log", "ab") as log:
+        while not done and time.monotonic() < end:
+            p = subprocess.Popen(base + (["--resume"] if resume else []), stdout=log, stderr=log)
+            resume = True
+            try:
+                while p.poll() is None and time.monotonic() < end:
+                    time.sleep(rng.uniform(0.2, 0.6))
+                    if coord_kills < 2 and (force_kill and not coord_kills or rng.random() < 0.15):
+                        if p.poll() is None:
+                            p.kill()
+                            coord_kills += 1
+                        continue
+                    node_kills += chaos_tick(cl, src, dst, rng, down)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+            done = p.returncode == 0
+            for s, node in down.items():  # heal before the next attempt
+                cl[s].start(node)
+            down.clear()
+            time.sleep(1)
+    return done, node_kills, coord_kills
+
+
+def reshard_phase(build: Path, root: Path, seed: int) -> None:
+    """2 shards x 3 nodes with an admin token: kvctl reshard 0 -> 1 and back under writes and kills."""
+    kill_all()
+    rng = random.Random(seed)
+    print(f"reshard phase seed {seed}", flush=True)
+    (root / "secrets").mkdir(mode=0o700)
+    token = root / "secrets" / "admin_token"
+    with os.fdopen(os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "w") as f:
+        f.write(secrets.token_hex(16) + "\n")
+    cl = [Cluster(build, root / f"s{s}", shard=s, token=token) for s in (0, 1)]
+    for c in cl:
+        c.root.mkdir()
+        for i in c.ports:
+            c.start(i)
+    spec = ";".join(f"{s}={c.ep()}" for s, c in enumerate(cl))
+    if not check("15a both shards elected a leader", all(c.wait(15, lambda c=c: c.leader(c.ep())) for c in cl)):
+        return
+    keys = slot_keys()
+    with ThreadPoolExecutor(8) as pool:
+        seeded = list(pool.map(lambda k: cl[0].ctl(spec, "put", k, "seed-" + k, flag="--shards")[0] == 0,
+                               keys.values()))
+    if not check("15b seeded one key in every slot", all(seeded)):
+        return
+    acked = {k: "seed-" + k for k in keys.values()}
+    expect_static = {s: [0] if s < 128 else [1] for s in range(256)}
+    expect_moved = {s: [1] if s in SLOTS else expect_static[s] for s in range(256)}
+
+    writers = [Writer(cl[0], spec), HotWriter(cl[0], spec)]
+    for w in writers:
+        w.start()
+    results = []
+    for step, (src, dst, want) in enumerate(((0, 1, expect_moved), (1, 0, expect_static))):
+        before = sum(w.moved_acks for w in writers)
+        ok, nk, ck = chaos_move(cl, spec, token, src, dst, rng, force_kill=step == 0)
+        results.append((nk, ck))
+        check(f"16{'ab'[step]} reshard {src} -> {dst} finished", ok, f"(node kills {nk}, coordinator kills {ck})")
+        during = sum(w.moved_acks for w in writers) - before
+        check(f"16{'cd'[step]} writers acked {during} puts to moved slots during the move", during > 10)
+        for c in cl:
+            for i in c.ports:
+                if procs[c.pk(i)].poll() is not None:
+                    c.start(i)
+        check(f"16{'ef'[step]} leaders back", all(c.wait(20, lambda c=c: c.leader(c.ep())) for c in cl))
+        got = slot_owners(cl, keys)
+        check(f"17{'ab'[step]} exactly one shard owns each of 256 slots, as expected after the move",
+              got == want, "" if got == want else str({s: o for s, o in got.items() if o != want[s]}))
+    check("16g a coordinator was killed and resumed", results[0][1] > 0)
+    check("16h nodes were killed", sum(nk for nk, _ in results) > 0)
+
+    for w in writers:
+        w.halt.set()
+    for w in writers:
+        w.join()
+    acked.update(writers[0].acked)
+    with ThreadPoolExecutor(8) as pool:
+        bad = [k for k, ok in zip(acked, pool.map(
+            lambda kv: cl[0].wait(20, lambda: cl[0].ctl(spec, "get", kv[0], flag="--shards") == (0, kv[1])),
+            acked.items()), strict=True) if not ok]
+    check(f"18a all {len(acked)} acked writes readable with the right value", not bad, str(bad[:5]))
+    hot = writers[1]
+    assert isinstance(hot, HotWriter)
+    bad_hot = [k for k, v in hot.acked.items()
+               if cl[0].ctl(spec, "get", k, flag="--shards")[1] not in (v, hot.maybe.get(k, v))]
+    check("18b hot keys hold their last acked value (or a later unacked overwrite)",
+          not bad_hot and len(hot.acked) == len(hot.keys), str(bad_hot))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-dir", type=Path, required=True, help="dir containing kvserver and kvctl")
     ap.add_argument("--keys", type=int, default=50)
+    ap.add_argument("--seed", type=int, default=int(time.time()), help="random choices of the reshard phase")
     a = ap.parse_args()
     # Vectors from shard_map.h; a mismatch means this helper drifted from the C++ hash.
     if [slot_of(k) for k in ("greeting", "foo", "a", "")] != [246, 119, 140, 37]:
@@ -270,6 +482,8 @@ def main() -> int:
         snapshot_phase(Cluster(build, root / "snap", 20), 200)
         (root / "sharded").mkdir()
         sharded_phase(build, root / "sharded", 100)
+        (root / "reshard").mkdir()
+        reshard_phase(build, root / "reshard", a.seed)
     except KeyboardInterrupt:
         check("interrupted", False)
     except Exception as e:  # fail loudly but still clean up
