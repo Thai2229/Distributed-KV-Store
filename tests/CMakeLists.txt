@@ -42,6 +42,10 @@ add_executable(sharded_client_tests sharded_client_test.cpp)
 target_link_libraries(sharded_client_tests PRIVATE kvstore_core GTest::gtest_main)
 gtest_discover_tests(sharded_client_tests PROPERTIES TIMEOUT 120)
 
+add_executable(sharded_client_dynamic_tests sharded_client_dynamic_test.cpp)
+target_link_libraries(sharded_client_dynamic_tests PRIVATE kvstore_core GTest::gtest_main)
+gtest_discover_tests(sharded_client_dynamic_tests PROPERTIES TIMEOUT 180)
+
 add_executable(sharded_e2e_process_test sharded_e2e_process_test.cpp)
 target_link_libraries(sharded_e2e_process_test PRIVATE kvstore_core GTest::gtest_main)
 target_compile_definitions(sharded_e2e_process_test PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>"

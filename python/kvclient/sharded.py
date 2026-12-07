@@ -1,12 +1,17 @@
-"""Static shard routing, mirroring the C++ ShardMap and ShardedClient (src/shard_map.cpp)."""
-from collections.abc import Sequence
+"""Shard routing with a per-slot (owner, ver) cache, mirroring the C++ ShardMap and ShardedClient."""
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 
-from .client import KvClient, KvError, Result, StatusInfo, _bytes
+from .client import KvClient, KvError, Result, StatusInfo, WrongShard, _bytes
 
 SLOTS = 256
 MAX_SPEC_LENGTH = 4096
 MAX_SHARDS = 64
 MAX_ENDPOINTS_PER_SHARD = 16
+MAX_REDIRECTS = 8  # WRONG_SHARD answers followed per operation
+MAX_VER = 2**40  # larger versions in hints or tables are treated as hostile
 
 
 def _valid_endpoint(endpoint: str) -> bool:
@@ -66,7 +71,14 @@ def shard_of(key: bytes, count: int) -> int:
 
 
 class ShardedClient:
-    """One KvClient per shard; each call goes to the shard that owns the key."""
+    """One KvClient per shard; each call goes to the shard that owns the key's slot.
+
+    The owner of each slot is cached with its version, starting from the static assignment. A
+    WRONG_SHARD hint (owner other than the answering shard, 1 <= ver <= 2^40) moves one slot if its
+    version is newer; a stale one is retried on the same shard after a 50..500 ms backoff. With no
+    usable hint the answering shard's tables are re-read with GetSlotMap, once per call. A write answered WRONG_SHARD or MIGRATING was not applied, so the
+    retry is safe; timed-out writes stay indeterminate as in KvClient.
+    """
 
     def __init__(
         self,
@@ -80,6 +92,10 @@ class ShardedClient:
             raise ValueError("ShardedClient needs endpoints for every shard")
         self._shards = [list(endpoints) for endpoints in shards]
         self._clients = [KvClient(endpoints, rpc_timeout, retry_deadline) for endpoints in self._shards]
+        self._retry_deadline = retry_deadline
+        self._lock = threading.Lock()
+        self._owner = [shard_of_slot(slot, len(self._shards)) for slot in range(SLOTS)]
+        self._ver = [1] * SLOTS  # ver 1 = the static map; a hint with ver 1 can never correct it
 
     def __enter__(self) -> "ShardedClient":  # noqa: PYI034
         return self
@@ -91,17 +107,78 @@ class ShardedClient:
         for client in self._clients:
             client.close()
 
-    def _client(self, key: str | bytes) -> KvClient:
-        return self._clients[shard_of(_bytes(key), len(self._clients))]
+    def _learn(self, slot: int, asked: int, owner: int, ver: int) -> bool:
+        """Take a validated hint if newer than the cache. True also if another thread already moved the slot."""
+        with self._lock:
+            if self._owner[slot] != asked:
+                return True
+            if ver <= self._ver[slot]:
+                return False
+            self._owner[slot] = owner
+            self._ver[slot] = ver
+            return True
+
+    def _refresh(self, slot: int, shard: int, end: float) -> bool:
+        """Merge the tables of the answering shard's nodes by highest ver; True if this slot's route changed."""
+        best = [(0, 0)] * SLOTS
+        for endpoint in self._shards[shard]:
+            if time.monotonic() >= end:
+                break
+            try:
+                table = self._clients[shard].get_slot_map(endpoint)
+            except KvError:
+                continue
+            if len(table) != SLOTS or not all(o < len(self._clients) and 1 <= v <= MAX_VER for o, v in table):
+                continue  # a node with a malformed table is skipped whole
+            best = [max(old, new, key=lambda t: t[1]) for old, new in zip(best, table, strict=True)]
+        with self._lock:
+            before = (self._owner[slot], self._ver[slot])
+            for i, (owner, ver) in enumerate(best):
+                if ver > self._ver[i]:
+                    self._owner[i] = owner
+                    self._ver[i] = ver
+            return (self._owner[slot], self._ver[slot]) != before
+
+    def _route(self, key: str | bytes, op: Callable[[KvClient], Result]) -> Result:
+        slot = slot_of(_bytes(key))
+        end = time.monotonic() + self._retry_deadline
+        backoff = 0.05
+        retried = False
+        refreshed = False
+        for hop in range(MAX_REDIRECTS + 1):
+            with self._lock:
+                asked = self._owner[slot]
+            try:
+                result = op(self._clients[asked])
+            except WrongShard as e:
+                retried = retried or e.retried
+                e.retried = retried
+                now = time.monotonic()
+                if hop >= MAX_REDIRECTS or now >= end:
+                    raise
+                if e.owner_shard < len(self._clients) and e.owner_shard != asked and 1 <= e.owner_ver <= MAX_VER:
+                    if not self._learn(slot, asked, e.owner_shard, e.owner_ver):
+                        # Stale hint from a lagging replica: ask the same shard again after a pause.
+                        time.sleep(min(backoff, end - now))
+                        backoff = min(backoff * 2, 0.5)
+                    continue
+                if refreshed or not self._refresh(slot, asked, end):
+                    raise
+                refreshed = True
+            else:
+                if retried:
+                    return replace(result, retried=True)
+                return result
+        raise AssertionError("unreachable: the last hop re-raises")
 
     def put(self, key: str | bytes, value: str | bytes) -> Result:
-        return self._client(key).put(key, value)
+        return self._route(key, lambda c: c.put(key, value))
 
     def get(self, key: str | bytes) -> Result:
-        return self._client(key).get(key)
+        return self._route(key, lambda c: c.get(key))
 
     def delete(self, key: str | bytes) -> Result:
-        return self._client(key).delete(key)
+        return self._route(key, lambda c: c.delete(key))
 
     def status(self) -> list[list[StatusInfo]]:
         """One list per shard, one entry per endpoint; an unreachable node has ok=False and error set."""

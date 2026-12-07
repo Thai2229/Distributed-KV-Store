@@ -24,6 +24,16 @@ class KvError(Exception):
     """The operation failed: invalid argument, or no success before the retry limits ran out."""
 
 
+class WrongShard(KvError):
+    """The node does not own the key's slot; owner_shard/owner_ver is its hint (owner_ver 0: no hint)."""
+
+    def __init__(self, message: str, owner_shard: int = 0, owner_ver: int = 0, retried: bool = False) -> None:
+        super().__init__(message)
+        self.retried = retried  # an earlier attempt of this call may have been applied
+        self.owner_shard = owner_shard
+        self.owner_ver = owner_ver
+
+
 @dataclass(frozen=True)
 class Result:
     found: bool = False  # get
@@ -73,7 +83,8 @@ class KvClient:
 
     UNAVAILABLE, TIMEOUT and transport errors move to the next endpoint with a 50ms..500ms doubling
     backoff until retry_deadline seconds have passed or max_attempts RPCs were made. INVALID_ARGUMENT
-    and WRONG_SHARD raise KvError at once.
+    and WRONG_SHARD (as WrongShard) raise KvError at once. MIGRATING retries the same node after a
+    backoff; it is a definite non-application, so it does not set Result.retried.
 
     A put that raised KvError, or returned Result.retried, is indeterminate: after TIMEOUT or a
     deadline the write may still commit later. Delete retries are not exactly-once, so a retried
@@ -142,6 +153,16 @@ class KvClient:
             resp.shard_id, max(resp.shard_count, 1), metrics=metrics,
         )
 
+    def get_slot_map(self, endpoint: str) -> list[tuple[int, int]]:
+        """(owner, ver) per slot from exactly this node's local table, no retry."""
+        try:
+            resp = self._stub(endpoint).GetSlotMap(kv_pb2.GetSlotMapRequest(), timeout=self._rpc_timeout)
+        except grpc.RpcError as e:
+            raise KvError(f"{endpoint}: {e.details()}") from e
+        if resp.code != kv_pb2.OK:
+            raise KvError(f"{endpoint}: node returned an error code")
+        return [(entry.owner, entry.ver) for entry in resp.slots]
+
     def _stub(self, endpoint: str) -> Any:
         with self._lock:
             if endpoint not in self._stubs:
@@ -195,11 +216,18 @@ class KvClient:
                 if resp.code == kv_pb2.INVALID_ARGUMENT:
                     raise KvError(f"{endpoint}: invalid argument")
                 if resp.code == kv_pb2.WRONG_SHARD:
-                    raise KvError(
+                    raise WrongShard(
                         f"{endpoint}: wrong shard: this node does not own the key; "
-                        "check that the client's shard map matches the cluster"
+                        "check that the client's shard map matches the cluster",
+                        getattr(resp, "owner_shard", 0),
+                        getattr(resp, "owner_ver", 0),
+                        retried,
                     )
-                if resp.code == kv_pb2.NOT_LEADER:
+                if resp.code == kv_pb2.MIGRATING:
+                    last_error = f"{endpoint[:64]}: slot migrating"
+                    redirected = True  # same node again, not a failure of this node
+                    sleep_first = True
+                elif resp.code == kv_pb2.NOT_LEADER:
                     last_error = f"{endpoint[:64]}: not leader"
                     hint = resp.leader_address
                     # Hints are trusted (same trust domain); a hostile server could steer the client.
