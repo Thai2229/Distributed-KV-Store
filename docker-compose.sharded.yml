@@ -3,7 +3,7 @@
 # Node ids only need to be unique inside one shard. Do not run it next to docker-compose.yml
 # (both use host ports 50051 to 50053).
 # Admin RPCs (kvctl reshard) need a token file. Create ./admin_token next to this file with one
-# token in it, owned by the image's kv user and mode 0400 (README, Sharding), e.g.
+# token in it, owned by the image's kv user and mode 0400 (docs/REFERENCE.md, Sharding), e.g.
 #   uid=$(docker run --rm --entrypoint id kvstore -u kv)
 #   printf '%s\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" > admin_token
 #   sudo chown "$uid" admin_token && chmod 0400 admin_token
