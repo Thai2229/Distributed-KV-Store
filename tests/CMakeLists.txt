@@ -86,3 +86,10 @@ target_compile_definitions(reshard_ctl_tests PRIVATE KVSERVER_BINARY="$<TARGET_F
                                                      KVCTL_BINARY="$<TARGET_FILE:kvctl>")
 add_dependencies(reshard_ctl_tests kvserver kvctl)
 gtest_discover_tests(reshard_ctl_tests PROPERTIES TIMEOUT 300)
+
+add_executable(reshard_load_tests reshard_load_test.cpp)
+target_link_libraries(reshard_load_tests PRIVATE kvstore_core GTest::gtest_main)
+target_compile_definitions(reshard_load_tests PRIVATE KVSERVER_BINARY="$<TARGET_FILE:kvserver>"
+                                                      KVCTL_BINARY="$<TARGET_FILE:kvctl>")
+add_dependencies(reshard_load_tests kvserver kvctl)
+gtest_discover_tests(reshard_load_tests PROPERTIES TIMEOUT 300)

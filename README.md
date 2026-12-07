@@ -2,7 +2,7 @@
 
 A replicated key-value store in C++20. Nodes agree on every write with Raft, talk over gRPC, and keep state on disk in a write-ahead log. Reads are linearizable. A client can connect to any node and is redirected to the leader.
 
-This is a learning project. It has no TLS and no authentication, so run it on loopback or a trusted network only. Design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+This is a learning project. It has no TLS, and its only authentication is the token that guards the slot-moving admin calls, so run it on loopback or a trusted network only. Design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Build and test
 
@@ -15,7 +15,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 424 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
+The 664 tests cover the store, WAL crash recovery, snapshots, Raft on a simulated network, gRPC, slot moves between shards (including writers running during a move), and `kvserver` and `kvctl` as real processes. CI also runs clang-format, clang-tidy and a Docker image build.
 
 ## Run a 3-node cluster
 
@@ -88,7 +88,15 @@ kvctl --shards "$S" --admin-token-file /run/secrets/kv_admin_token reshard --slo
 
 Slots (0 to 255, a number, a range or a comma list) move one at a time from shard `--from` to shard `--to` (ids of the `--shards` spec). Writes to the slot being copied get MIGRATING and are retried by clients; everything else keeps working. `--resume` continues an interrupted run and `--abort` undoes one that has not reached the handoff; both work from the tables alone, on any machine. `--deadline-s N` (default 3600) bounds one run. The token file is read by kvctl under the same rules as the server's (the user running kvctl owns it or is root) and is never passed on the command line or printed. Progress goes to stdout. Exit codes: 0 done, 1 failed (the last stderr line says whether it was rolled back cleanly, the state is unknown, or the move is past the point of no return and needs `--resume`), 2 usage. Run only one `kvctl reshard` at a time. The coordinator sends the token in clear and trusts what the replicas answer: anyone who can intercept or forge replies on the network can steer it, including into purging a slot, so run it only on a trusted network. Details are in `docs/ARCHITECTURE.md`.
 
-`docker-compose.sharded.yml` runs the same layout (services `kv-s0-1` to `kv-s0-3` and `kv-s1-1` to `kv-s1-3`, node ids 1 to 3 inside each shard). Start it with `docker compose -f docker-compose.sharded.yml up --build`. Host ports are 50051 to 50053 for shard 0 and 50061 to 50063 for shard 1, so it cannot run next to `docker-compose.yml`. From the host, use the `S` value above. Inside the network, use `--shards "0=kv-s0-1:50051,kv-s0-2:50051,kv-s0-3:50051;1=kv-s1-1:50051,kv-s1-2:50051,kv-s1-3:50051"`. The file is only checked with `docker compose config` in CI; it was not started in a container here.
+`docker-compose.sharded.yml` runs the same layout (services `kv-s0-1` to `kv-s0-3` and `kv-s1-1` to `kv-s1-3`, node ids 1 to 3 inside each shard). Start it with `docker compose -f docker-compose.sharded.yml up --build`. Host ports are 50051 to 50053 for shard 0 and 50061 to 50063 for shard 1, so it cannot run next to `docker-compose.yml`. From the host, use the `S` value above. Inside the network, use `--shards "0=kv-s0-1:50051,kv-s0-2:50051,kv-s0-3:50051;1=kv-s1-1:50051,kv-s1-2:50051,kv-s1-3:50051"`. The file passes the token to every node with `--admin-token-file /run/secrets/admin_token`. Create `./admin_token` next to the compose file first, owned by the image's `kv` user with mode 0400 (the header of the compose file shows the commands). Compose mounts it with the host file's owner and mode, and `kvserver` refuses to start if they are wrong. To move slots 100 to 127 from shard 0 to shard 1 from inside the network:
+
+```bash
+docker compose -f docker-compose.sharded.yml exec kv-s0-1 kvctl \
+  --shards "0=kv-s0-1:50051,kv-s0-2:50051,kv-s0-3:50051;1=kv-s1-1:50051,kv-s1-2:50051,kv-s1-3:50051" \
+  --admin-token-file /run/secrets/admin_token reshard --slots 100-127 --from 0 --to 1
+```
+
+The file is only checked with `docker compose config` in CI. The stack, including the token mount and this command, has never been started in a container here.
 
 `--shards` replaces `--endpoints` (using both is a usage error). `status` prints one block per shard, and each node line ends with `shard=<id>/<count>`, so a node started with the wrong shard flags is easy to spot. A node that gets a key it does not own answers WRONG_SHARD with a hint (the slot's owner shard and version). The C++ client keeps a per-slot owner cache, starting from the static map, and follows a newer valid hint (at most 8 redirects per call), ignoring older or invalid ones. A slot that is being moved answers MIGRATING, and the client retries the same shard with backoff until its deadline. With no usable hint it reads `GetSlotMap` from that shard's nodes once and retries if the slot changed. If none of that helps, the call fails with a "wrong shard" error. Both clients follow hints. The static map starts every slot at ver 1, so a hint with ver 1 can never correct it. Hints change one slot, but the `GetSlotMap` refresh can update many slots, and versions up to 2^40 are accepted, so a hostile server could wedge slots until the process restarts. This is the same trust domain as NOT_LEADER hints. A WRONG_SHARD or MIGRATING answer means that attempt did not apply the write, so it is never reported as done. A call that finally fails can still have `retried=true` from an earlier timed-out attempt, and then the write is indeterminate. With `--shards`, `status` exits 1 if any shard has no reachable node. `bench` also accepts `--shards`. With `--shard-count 1` the server never answers WRONG_SHARD.
 
@@ -100,7 +108,38 @@ Limits:
 - There are no multi-key operations and no atomicity across shards.
 - Every node of one shard must use the same shard id. Check it with `kvctl status`.
 - The shard flags are not persisted, so pass them on every start.
-- There is no TLS or authentication.
+- There is no TLS. Only the admin calls take a token.
+
+## Live resharding
+
+Slot ownership can move between running shards while clients keep reading and writing. The set of shards and their endpoints stays fixed. To add capacity, start a new shard with `--initial-slots none` (it owns no slots, and needs `--shard-count` above 1) and move slots to it.
+
+Each shard keeps a replicated table of its 256 slots (owner, state, version), changed only through its Raft log. `kvctl reshard` moves one slot at a time from shard S to shard T in seven steps:
+
+1. T starts importing the slot at the next version.
+2. S marks the slot as exporting. Reads still work and writes get MIGRATING.
+3. The coordinator copies the slot from S to T in pages.
+4. Both shards compute a key count and a CRC32 of the slot. If they differ the move is rolled back.
+5. S hands the slot off. This is the point of no return, and S stops serving the slot.
+6. T commits the import and serves the slot.
+7. S deletes its copy.
+
+What this gives you:
+
+- A write that got OK is on the slot's owner and is still readable after the move. Ownership is checked when each log entry is applied, so a write that commits after the handoff is skipped and its client gets WRONG_SHARD or MIGRATING, never OK. Two shards never apply the same write.
+- Only the slot being copied refuses writes. Other slots and all reads keep working, except that between steps 5 and 6 the slot itself answers MIGRATING or WRONG_SHARD.
+- Clients (C++ and Python) follow the hints and retry. A call that ends in a timeout is still indeterminate, as without resharding.
+- The coordinator keeps no state. After a crash of `kvctl`, `--resume` reads the tables of both shards and continues, and `--abort` undoes a move that has not reached the handoff. A node crash is covered by Raft. If the coordinator dies and nobody resumes, the slot keeps answering MIGRATING to writes.
+
+`tests/reshard_load_test.cpp` and `python/tests/test_integration.py` run writers (and deleters) against two real 3-node shards while a move goes out and back, then check every acknowledged write and delete. `scripts/chaos.py` does the same while killing nodes (including both leaders) and the coordinator.
+
+Caveats:
+
+- Plaintext. The token and the copied data travel unencrypted.
+- One coordinator at a time. A plain run refuses a slot that is mid-move, but two coordinators on the same slot are not supported.
+- The topology is static. New shards need a new cluster, then a move.
+- The Raft port has no authentication and shares the listener with the admin calls, so the token does not protect against anyone who can reach the port. Restrict the port at the network level.
+- Upgrade every replica of a shard before the first admin call.
 
 ## Benchmark and chaos test
 
@@ -117,11 +156,11 @@ ops=2000 errors=0 seconds=1.10665 ops_per_sec=1807.25 p50_us=4053.09 p99_us=8332
 
 Every write waits for an fsync on a majority, so this is bounded by disk latency. Treat it as a rough figure.
 
-`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart. A third phase runs 2 shards of 3 nodes, writes about 100 keys through `--shards`, checks that a shard 0 node rejects a shard 1 key, kills shard 0's leader while checking that shard 1 still takes writes, and then restarts all six nodes and checks every key.
+`chaos.py` starts a real cluster, writes 50 keys, kills the leader, checks for a new leader and no lost keys, restarts the node, then kills and restarts all three and checks again. A second phase runs a fresh cluster with `--snapshot-threshold 20`, writes 200 keys, kills a follower, writes 200 more, and checks that the restarted follower catches up and that all keys survive a full restart. A third phase runs 2 shards of 3 nodes, writes about 100 keys through `--shards`, checks that a shard 0 node rejects a shard 1 key, kills shard 0's leader while checking that shard 1 still takes writes, and then restarts all six nodes and checks every key. A fourth phase starts 2 shards of 3 nodes with an admin token file, runs a writer that records every acknowledged put, and moves 64 slots from shard 0 to shard 1 and back with `kvctl reshard`. While each move runs, the script kills and restarts nodes (the source leader, the target leader or a random one, at most one per shard at a time) and SIGKILLs the coordinator, which it then reruns with `--resume`. At the end it checks that exactly one shard serves each of the 256 slots and that every acknowledged write reads back with its value. `--seed N` fixes the random choices of that phase. CI does not run `chaos.py`.
 
 ## Known limits
 
-- No TLS or peer authentication.
+- No TLS or peer authentication. The admin token protects nothing on an untrusted network (see Live resharding).
 - Sharding has no cross-shard operations (see Sharding).
 - Compaction still pauses the applier while the store is copied. That takes about a second at the 256 MiB cap (measured 0.35 to 1.3 s). Serializing and writing run on a snapshot thread. A snapshot in flight holds the store plus one copy until serialization ends, and then the serialized string. The peak is about 2x the store plus the string, and steady RSS returns after the copy is released. A follower needs about 3x the store size in memory to install one. Stop() waits for an in-flight serializer (about 3.5 s at 200 MiB). A store over 256 MiB or 4M entries never compacts, so its log grows.
 - Because there is no peer authentication, a client that claims a peer id can replace a node's whole state with an InstallSnapshot.
