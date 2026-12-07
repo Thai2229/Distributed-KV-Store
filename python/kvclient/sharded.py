@@ -1,12 +1,16 @@
-"""Static shard routing, mirroring the C++ ShardMap and ShardedClient (src/shard_map.cpp)."""
-from collections.abc import Sequence
+"""Shard routing with a per-slot (owner, ver) cache, mirroring the C++ ShardMap and ShardedClient."""
+import threading
+import time
+from collections.abc import Callable, Sequence
 
-from .client import KvClient, KvError, Result, StatusInfo, _bytes
+from .client import KvClient, KvError, Result, StatusInfo, WrongShard, _bytes
 
 SLOTS = 256
 MAX_SPEC_LENGTH = 4096
 MAX_SHARDS = 64
 MAX_ENDPOINTS_PER_SHARD = 16
+MAX_REDIRECTS = 8  # WRONG_SHARD answers followed per operation
+MAX_VER = 2**40  # larger versions in hints or tables are treated as hostile
 
 
 def _valid_endpoint(endpoint: str) -> bool:
@@ -66,7 +70,13 @@ def shard_of(key: bytes, count: int) -> int:
 
 
 class ShardedClient:
-    """One KvClient per shard; each call goes to the shard that owns the key."""
+    """One KvClient per shard; each call goes to the shard that owns the key's slot.
+
+    The owner of each slot is cached with its version, starting from the static assignment. A
+    WRONG_SHARD hint moves one slot if its version is newer; with no usable hint the tables are
+    re-read with GetSlotMap. A write answered WRONG_SHARD or MIGRATING was not applied, so the
+    retry is safe; timed-out writes stay indeterminate as in KvClient.
+    """
 
     def __init__(
         self,
@@ -80,6 +90,10 @@ class ShardedClient:
             raise ValueError("ShardedClient needs endpoints for every shard")
         self._shards = [list(endpoints) for endpoints in shards]
         self._clients = [KvClient(endpoints, rpc_timeout, retry_deadline) for endpoints in self._shards]
+        self._retry_deadline = retry_deadline
+        self._lock = threading.Lock()
+        self._owner = [shard_of_slot(slot, len(self._shards)) for slot in range(SLOTS)]
+        self._ver = [0] * SLOTS
 
     def __enter__(self) -> "ShardedClient":  # noqa: PYI034
         return self
@@ -91,17 +105,53 @@ class ShardedClient:
         for client in self._clients:
             client.close()
 
-    def _client(self, key: str | bytes) -> KvClient:
-        return self._clients[shard_of(_bytes(key), len(self._clients))]
+    def _update(self, slot: int, owner: int, ver: int) -> bool:
+        """Take (owner, ver) for this slot only if it is plausible and newer than the cache."""
+        if owner >= len(self._clients) or ver > MAX_VER:
+            return False
+        with self._lock:
+            if ver <= self._ver[slot]:
+                return False
+            self._owner[slot] = owner
+            self._ver[slot] = ver
+            return True
+
+    def _refresh(self) -> None:
+        """Merge every shard's local table per slot by highest ver; unreachable shards are skipped."""
+        for client, endpoints in zip(self._clients, self._shards, strict=True):
+            for endpoint in endpoints:
+                try:
+                    table = client.get_slot_map(endpoint)
+                except KvError:
+                    continue
+                if len(table) == SLOTS:
+                    for slot, (owner, ver) in enumerate(table):
+                        self._update(slot, owner, ver)
+                break
+
+    def _route(self, key: str | bytes, op: Callable[[KvClient], Result]) -> Result:
+        slot = slot_of(_bytes(key))
+        end = time.monotonic() + self._retry_deadline
+        for _ in range(MAX_REDIRECTS + 1):
+            with self._lock:
+                client = self._clients[self._owner[slot]]
+            try:
+                return op(client)
+            except WrongShard as e:
+                if time.monotonic() >= end:
+                    raise
+                if not self._update(slot, e.owner_shard, e.owner_ver):
+                    self._refresh()
+        raise KvError(f"too many redirects for slot {slot}: the shards disagree about its owner")
 
     def put(self, key: str | bytes, value: str | bytes) -> Result:
-        return self._client(key).put(key, value)
+        return self._route(key, lambda c: c.put(key, value))
 
     def get(self, key: str | bytes) -> Result:
-        return self._client(key).get(key)
+        return self._route(key, lambda c: c.get(key))
 
     def delete(self, key: str | bytes) -> Result:
-        return self._client(key).delete(key)
+        return self._route(key, lambda c: c.delete(key))
 
     def status(self) -> list[list[StatusInfo]]:
         """One list per shard, one entry per endpoint; an unreachable node has ok=False and error set."""

@@ -1,11 +1,20 @@
 """ShardedClient, parse_shards and the --shards CLI against fake servers."""
+import time
+from concurrent import futures
 from typing import Any
 
 import pytest
 from kvclient import ShardedClient
 from kvclient.__main__ import main
-from kvclient.client import KvError, kv_pb2
-from kvclient.sharded import parse_shards, shard_of, shard_of_slot, slot_of
+from kvclient.client import KvClient, KvError, kv_pb2
+from kvclient.sharded import (
+    MAX_REDIRECTS,
+    SLOTS,
+    parse_shards,
+    shard_of,
+    shard_of_slot,
+    slot_of,
+)
 from test_client import Fake, closed_port, start  # noqa: F401  (start is a fixture)
 
 # Same table as RejectsMalformed in tests/shard_map_test.cpp, plus non-ASCII digits.
@@ -91,10 +100,10 @@ def test_down_shard_fails_only_its_keys(start: Any) -> None:  # noqa: F811
                     client.put(key, b"v")
 
 
-def test_wrong_shard_fails_fast(start: Any) -> None:  # noqa: F811
+def test_wrong_shard_fails_fast_on_plain_client(start: Any) -> None:  # noqa: F811
     fake, addr = start()
     fake.handler = lambda r: kv_pb2.PutResponse(code=kv_pb2.WRONG_SHARD)
-    with ShardedClient([[addr]]) as client, pytest.raises(KvError, match="wrong shard"):
+    with KvClient([addr]) as client, pytest.raises(KvError, match="wrong shard"):
         client.put(b"k", b"v")
     assert fake.calls == 1
 
@@ -145,3 +154,125 @@ def test_cli_usage_errors(argv: list[str], message: str, capsys: Any) -> None:
         main(argv)
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+# --- dynamic routing: hints, MIGRATING, GetSlotMap refresh ---
+
+REPLY = {
+    kv_pb2.PutRequest: kv_pb2.PutResponse,
+    kv_pb2.GetRequest: kv_pb2.GetResponse,
+    kv_pb2.DeleteRequest: kv_pb2.DeleteResponse,
+}
+
+
+def reply(request: Any, code: int, **fields: Any) -> Any:
+    return REPLY[type(request)](code=code, **fields)
+
+
+def wrong(owner: int, ver: int) -> Any:
+    return lambda r: reply(r, kv_pb2.WRONG_SHARD, owner_shard=owner, owner_ver=ver)
+
+
+def key_in_shard(shard: int, skip: int = 0) -> bytes:
+    keys = [k for k in (f"key-{i}".encode() for i in range(500)) if shard_of(k, 2) == shard]
+    return keys[skip]
+
+
+def test_follows_hint_and_caches_slot(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    fakes[0].handler = wrong(1, 2)
+    key = key_in_shard(0)
+    with ShardedClient(spec) as client:
+        client.put(key, b"v")
+        client.put(key, b"w")
+        assert client.get(key).value == b"w"
+    assert fakes[1].data == {key: b"w"}
+    assert fakes[0].calls == 1  # the cache sends later calls straight to the new owner
+
+
+def test_older_hint_is_ignored(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    key = key_in_shard(0)
+    fakes[0].handler = wrong(1, 5)
+    with ShardedClient(spec) as client:
+        client.put(key, b"v")
+        fakes[1].handler = lambda r: wrong(0, 3)(r) if fakes[1].calls == 2 else None  # lagging follower
+        client.put(key, b"w")
+    assert fakes[1].data == {key: b"w"}
+    assert fakes[0].calls == 1  # slot stayed on shard 1
+
+
+def test_hostile_hints_do_not_poison_other_slots(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    victim, other = key_in_shard(0), key_in_shard(0, skip=1)
+    assert slot_of(victim) != slot_of(other)
+    hostile = [wrong(99, 5), wrong(1, 2**40 + 1), wrong(1, 0)]
+    fakes[0].handler = lambda r: hostile[(fakes[0].calls - 1) % 3](r) if r.key == victim else None
+    with ShardedClient(spec, retry_deadline=2) as client:
+        with pytest.raises(KvError, match="redirect"):
+            client.put(victim, b"v")
+        client.put(other, b"v")
+    assert other in fakes[0].data
+    assert not fakes[1].data
+
+
+def test_migrating_is_retried_on_same_shard(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    key = key_in_shard(1)
+    fakes[1].handler = lambda r: reply(r, kv_pb2.MIGRATING) if fakes[1].calls <= 2 else None
+    with ShardedClient(spec, retry_deadline=5) as client:
+        result = client.put(key, b"v")
+    assert fakes[1].calls == 3
+    assert not result.retried  # MIGRATING is a definite non-application
+    assert fakes[1].data == {key: b"v"}
+
+
+def test_migrating_stops_at_deadline(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    fakes[0].handler = lambda r: reply(r, kv_pb2.MIGRATING)
+    began = time.monotonic()
+    with ShardedClient(spec, retry_deadline=0.5) as client, pytest.raises(KvError):
+        client.get(key_in_shard(0))
+    assert time.monotonic() - began < 3
+
+
+def test_redirect_cap(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    version = iter(range(2, 10_000))  # every hop is "newer": the shards disagree forever
+    for shard, fake in enumerate(fakes):
+        fake.handler = lambda r, s=shard: wrong(1 - s, next(version))(r)
+    with ShardedClient(spec, retry_deadline=10) as client, pytest.raises(KvError, match="redirect"):
+        client.put(key_in_shard(0), b"v")
+    assert fakes[0].calls + fakes[1].calls == MAX_REDIRECTS + 1
+
+
+def test_slot_map_refresh_merges_by_highest_ver(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    key = key_in_shard(0)
+    fakes[0].handler = lambda r: reply(r, kv_pb2.WRONG_SHARD)  # no usable hint
+    fakes[0].slot_map = [(1, 3)] * SLOTS
+    fakes[1].slot_map = [(0, 2)] * SLOTS  # lagging replica with an older table
+    with ShardedClient(spec) as client:
+        client.put(key, b"v")
+        client.put(key, b"w")
+    assert fakes[1].data == {key: b"w"}
+    assert fakes[0].calls == 1
+
+
+def test_invalid_slot_map_is_ignored(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    fakes[0].handler = lambda r: reply(r, kv_pb2.WRONG_SHARD)
+    fakes[0].slot_map = [(7, 3)] * SLOTS  # owner out of range
+    with ShardedClient(spec, retry_deadline=2) as client, pytest.raises(KvError):
+        client.put(key_in_shard(0), b"v")
+
+
+def test_cache_is_thread_safe(start: Any) -> None:  # noqa: F811
+    fakes, spec = make_cluster(start, 2)
+    fakes[0].handler = wrong(1, 2)
+    keys = [f"t-{i}".encode() for i in range(200)]
+    with ShardedClient(spec) as client, futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda k: client.put(k, b"v"), keys))
+        assert all(client.get(k).value == b"v" for k in keys)
+    assert set(fakes[1].data) == set(keys)
+    assert not fakes[0].data

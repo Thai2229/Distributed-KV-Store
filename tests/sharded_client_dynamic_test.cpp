@@ -272,6 +272,37 @@ INSTANTIATE_TEST_SUITE_P(Hints, HostileHintTest,
                                            Hostile{0, 2, "owner_is_the_answering_shard"}),
                          [](const auto& info) { return std::string(info.param.name); });
 
+// The static map starts at ver 1 (documented), so a ver-1 hint can never correct it.
+TEST_F(DynamicClientTest, AVersionOneHintIsIgnoredBecauseTheStaticMapStartsAtVersionOne) {
+  Build(2, {{0}, {1}});
+  ShardedClient client(*map_, 300ms, 1500ms);
+  std::string key = KeyOn(*map_, 0, 0);
+  MoveToShard1(Node(0), key, 1);
+  auto put = client.Put(key, "v");
+  EXPECT_FALSE(put.ok);
+  EXPECT_NE(put.error.find("wrong shard"), std::string::npos) << put.error;
+  EXPECT_EQ(Node(1).calls.load(), 0);
+  EXPECT_EQ(Node(0).applied.load(), 0);
+}
+
+// A hint naming the answering shard itself, even with a newer ver, is not followed or cached.
+TEST_F(DynamicClientTest, AHintNamingTheAnsweringShardIsNotCached) {
+  Build(2, {{0}, {1}});
+  ShardedClient client(*map_, 300ms, 1500ms);
+  std::string key = KeyOn(*map_, 0, 0);
+  std::atomic<bool> bad{true};
+  Node(0).decide = [&bad, &key](const std::string& k) {
+    if (bad && k == key) {
+      return Wrong(0, 50);
+    }
+    return Verdict{};
+  };
+  EXPECT_FALSE(client.Put(key, "v").ok);
+  bad = false;
+  ASSERT_TRUE(client.Put(key, "v").ok);
+  EXPECT_EQ(Node(1).calls.load(), 0);
+}
+
 TEST_F(DynamicClientTest, AHintAtTheVersionCeilingIsAccepted) {
   Build(2, {{0}, {1}});
   ShardedClient client(*map_, 500ms, 3000ms);
