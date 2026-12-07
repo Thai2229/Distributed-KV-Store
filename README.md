@@ -4,6 +4,10 @@ A replicated key-value store in C++20. Nodes agree on every write with Raft, tal
 
 This is a learning project. It has no TLS. The only authentication is a token for the slot-moving admin calls. Run it on loopback or a trusted network only. Design notes are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+![A live reshard: 64 slots move between two shards while a writer keeps going, a shard leader is killed with kill -9, and all 970 keys read back correctly](docs/demo.gif)
+
+The clip replays captured output from a real run on one machine: two shards of three `kvserver` processes, `kvctl reshard` moving 64 slots under write traffic, a leader killed with `kill -9`, and every acknowledged write read back. The typing is animated and 62 of the 64 slot moves are collapsed to one line.
+
 ## Build and test
 
 Needs CMake, a C++20 compiler, GoogleTest, gRPC and protobuf. On Ubuntu 24.04:
