@@ -2,6 +2,7 @@
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 from .client import KvClient, KvError, Result, StatusInfo, WrongShard, _bytes
 
@@ -73,8 +74,9 @@ class ShardedClient:
     """One KvClient per shard; each call goes to the shard that owns the key's slot.
 
     The owner of each slot is cached with its version, starting from the static assignment. A
-    WRONG_SHARD hint moves one slot if its version is newer; with no usable hint the tables are
-    re-read with GetSlotMap. A write answered WRONG_SHARD or MIGRATING was not applied, so the
+    WRONG_SHARD hint (owner other than the answering shard, 1 <= ver <= 2^40) moves one slot if its
+    version is newer; a stale one is retried on the same shard after a 50..500 ms backoff. With no
+    usable hint the answering shard's tables are re-read with GetSlotMap, once per call. A write answered WRONG_SHARD or MIGRATING was not applied, so the
     retry is safe; timed-out writes stay indeterminate as in KvClient.
     """
 
@@ -93,7 +95,7 @@ class ShardedClient:
         self._retry_deadline = retry_deadline
         self._lock = threading.Lock()
         self._owner = [shard_of_slot(slot, len(self._shards)) for slot in range(SLOTS)]
-        self._ver = [0] * SLOTS
+        self._ver = [1] * SLOTS  # ver 1 = the static map; a hint with ver 1 can never correct it
 
     def __enter__(self) -> "ShardedClient":  # noqa: PYI034
         return self
@@ -105,44 +107,69 @@ class ShardedClient:
         for client in self._clients:
             client.close()
 
-    def _update(self, slot: int, owner: int, ver: int) -> bool:
-        """Take (owner, ver) for this slot only if it is plausible and newer than the cache."""
-        if owner >= len(self._clients) or ver > MAX_VER:
-            return False
+    def _learn(self, slot: int, asked: int, owner: int, ver: int) -> bool:
+        """Take a validated hint if newer than the cache. True also if another thread already moved the slot."""
         with self._lock:
+            if self._owner[slot] != asked:
+                return True
             if ver <= self._ver[slot]:
                 return False
             self._owner[slot] = owner
             self._ver[slot] = ver
             return True
 
-    def _refresh(self) -> None:
-        """Merge every shard's local table per slot by highest ver; unreachable shards are skipped."""
-        for client, endpoints in zip(self._clients, self._shards, strict=True):
-            for endpoint in endpoints:
-                try:
-                    table = client.get_slot_map(endpoint)
-                except KvError:
-                    continue
-                if len(table) == SLOTS:
-                    for slot, (owner, ver) in enumerate(table):
-                        self._update(slot, owner, ver)
+    def _refresh(self, slot: int, shard: int, end: float) -> bool:
+        """Merge the tables of the answering shard's nodes by highest ver; True if this slot's route changed."""
+        best = [(0, 0)] * SLOTS
+        for endpoint in self._shards[shard]:
+            if time.monotonic() >= end:
                 break
+            try:
+                table = self._clients[shard].get_slot_map(endpoint)
+            except KvError:
+                continue
+            if len(table) != SLOTS or not all(o < len(self._clients) and 1 <= v <= MAX_VER for o, v in table):
+                continue  # a node with a malformed table is skipped whole
+            best = [max(old, new, key=lambda t: t[1]) for old, new in zip(best, table, strict=True)]
+        with self._lock:
+            before = (self._owner[slot], self._ver[slot])
+            for i, (owner, ver) in enumerate(best):
+                if ver > self._ver[i]:
+                    self._owner[i] = owner
+                    self._ver[i] = ver
+            return (self._owner[slot], self._ver[slot]) != before
 
     def _route(self, key: str | bytes, op: Callable[[KvClient], Result]) -> Result:
         slot = slot_of(_bytes(key))
         end = time.monotonic() + self._retry_deadline
-        for _ in range(MAX_REDIRECTS + 1):
+        backoff = 0.05
+        retried = False
+        refreshed = False
+        for hop in range(MAX_REDIRECTS + 1):
             with self._lock:
-                client = self._clients[self._owner[slot]]
+                asked = self._owner[slot]
             try:
-                return op(client)
+                result = op(self._clients[asked])
             except WrongShard as e:
-                if time.monotonic() >= end:
+                retried = retried or e.retried
+                e.retried = retried
+                now = time.monotonic()
+                if hop >= MAX_REDIRECTS or now >= end:
                     raise
-                if not self._update(slot, e.owner_shard, e.owner_ver):
-                    self._refresh()
-        raise KvError(f"too many redirects for slot {slot}: the shards disagree about its owner")
+                if e.owner_shard < len(self._clients) and e.owner_shard != asked and 1 <= e.owner_ver <= MAX_VER:
+                    if not self._learn(slot, asked, e.owner_shard, e.owner_ver):
+                        # Stale hint from a lagging replica: ask the same shard again after a pause.
+                        time.sleep(min(backoff, end - now))
+                        backoff = min(backoff * 2, 0.5)
+                    continue
+                if refreshed or not self._refresh(slot, asked, end):
+                    raise
+                refreshed = True
+            else:
+                if retried:
+                    return replace(result, retried=True)
+                return result
+        raise AssertionError("unreachable: the last hop re-raises")
 
     def put(self, key: str | bytes, value: str | bytes) -> Result:
         return self._route(key, lambda c: c.put(key, value))

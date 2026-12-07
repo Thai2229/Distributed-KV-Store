@@ -27,8 +27,9 @@ class KvError(Exception):
 class WrongShard(KvError):
     """The node does not own the key's slot; owner_shard/owner_ver is its hint (owner_ver 0: no hint)."""
 
-    def __init__(self, message: str, owner_shard: int = 0, owner_ver: int = 0) -> None:
+    def __init__(self, message: str, owner_shard: int = 0, owner_ver: int = 0, retried: bool = False) -> None:
         super().__init__(message)
+        self.retried = retried  # an earlier attempt of this call may have been applied
         self.owner_shard = owner_shard
         self.owner_ver = owner_ver
 
@@ -220,6 +221,7 @@ class KvClient:
                         "check that the client's shard map matches the cluster",
                         getattr(resp, "owner_shard", 0),
                         getattr(resp, "owner_ver", 0),
+                        retried,
                     )
                 if resp.code == kv_pb2.MIGRATING:
                     last_error = f"{endpoint[:64]}: slot migrating"
