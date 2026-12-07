@@ -21,6 +21,7 @@ class Fake(kv_pb2_grpc.KvServiceServicer):  # type: ignore[misc]
         self.handler: Handler | None = None
         self.status_response: Any = None  # scripted Status reply, None means the default one
         self.shard = (0, 0)  # (shard_id, shard_count) reported by Status; 0 = old server
+        self.slot_map_calls = 0
         self.slot_map: list[tuple[int, int]] = []  # (owner, ver) per slot for GetSlotMap; empty = no usable table
 
     def _scripted(self, request: Any) -> Any:
@@ -51,6 +52,7 @@ class Fake(kv_pb2_grpc.KvServiceServicer):  # type: ignore[misc]
         return kv_pb2.DeleteResponse(code=kv_pb2.OK, existed=existed)
 
     def GetSlotMap(self, request: Any, context: Any) -> Any:
+        self.slot_map_calls += 1
         entries = [kv_pb2.SlotEntry(owner=o, ver=v) for o, v in self.slot_map]
         return kv_pb2.GetSlotMapResponse(code=kv_pb2.OK, initialized=True, slots=entries)
 
