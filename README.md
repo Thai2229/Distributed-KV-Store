@@ -46,13 +46,3 @@ For two shards use `docker-compose.sharded.yml` and `kvctl --shards ... reshard 
 ## Docs
 
 [Architecture](docs/ARCHITECTURE.md) · [Reference](docs/REFERENCE.md)
-
-## Mapping to the Collins Aerospace posting
-
-| Posting asks for | Where it shows up |
-| --- | --- |
-| Multi-threaded, real-time software | `ThreadPool`, `std::shared_mutex` store, Raft timers and applier thread, per-RPC deadlines, admission limits |
-| Multiprocessing and APIs | Separate `kvserver` processes over gRPC, a client library and CLI, process-level tests |
-| C++ and Python | C++20 core, Python client and chaos script |
-| Linux | fdatasync, signals, `O_NOFOLLOW` opens, Docker on Ubuntu |
-| Git, Agile, code review | One PR per step, a review pass on each, tests written first |
